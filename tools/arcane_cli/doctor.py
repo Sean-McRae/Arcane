@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import hostcheck, keyfile, machine, options, packs, rocm, service, state_root, settings as settings_mod
 from .files import Sandbox
-from .memfit import memory_advice
+from .memfit import memory_advice, memory_holders
 from .measured import SERVER_FLAGS
 
 GTT_PARAMS = machine.FULL.gtt_params          # the 128 GB class: "amdgpu.gttsize=126976 ttm.pages_limit=32505856"
@@ -561,9 +561,19 @@ def run_checks(host, s, measure=False, offer_private_runtime=True):
     if live:
         add("gpu-free", "GPU memory is free", "pass", "in use by the Arcane server (started by this tool, or the service)")
     elif used and max(used) > GPU_BUSY_BYTES:
-        add("gpu-free", "GPU memory is free", "fail", f"{_gb(max(used))} of GPU memory is in use",
-            "The GPU memory is held by another program (for example another inference server). Stop it first. "
-            "Arcane does not start while it runs. " + memory_advice(host), ("start",))
+        # An Arcane engine that this tool did not start (a container, another install or a hand-start) is not a
+        # reason to stop a program: the GPU belongs to Arcane already. Show it as a pass, with its process.
+        engines = [h for h in memory_holders(host, limit=32)
+                   if h.name == "arcane" or h.name.startswith("arcane-")]
+        if engines:
+            who = ", ".join(f"PID {h.pid} {h.name}" for h in engines)
+            add("gpu-free", "GPU memory is free", "pass",
+                f"in use by a running Arcane engine ({who}) that this tool did not start: a container, another "
+                "install or a hand-start")
+        else:
+            add("gpu-free", "GPU memory is free", "fail", f"{_gb(max(used))} of GPU memory is in use",
+                "The GPU memory is held by another program (for example another inference server). Stop it first. "
+                "Arcane does not start while it runs. " + memory_advice(host), ("start",))
     else:
         add("gpu-free", "GPU memory is free", "pass", f"{_gb(max(used or [0]))} in use")
 

@@ -26,7 +26,7 @@ def test_unrecorded_server_is_named_and_not_stopped(tmp_path):
     lines = []
     host.out = lines.append
     assert steps.stop(host, settings.build(repo, host)) == 1
-    assert lines == ['A Arcane server still runs: PID 4120 (python). This tool did not stop it. '
+    assert lines == ['An Arcane server still runs: PID 4120 (python). This tool did not stop it. '
                      'Use the terminal, service or container that started it.']
     assert host.runner.terminated == []
 

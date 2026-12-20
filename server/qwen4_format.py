@@ -15,7 +15,6 @@ from __future__ import annotations
 import base64
 import codecs
 import collections
-import copy
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 import json
@@ -244,7 +243,9 @@ class Qwen4ChatEncoder:
         if preserve_thinking is None:
             preserve_thinking = True
 
-        msgs = copy.deepcopy(list(messages))
+        # Shallow copies of the message dicts are enough: nothing below changes a nested value. A deepcopy of a
+        # long conversation cost about 4 ms for each encode pass (plan, cache prefix, shared prefix).
+        msgs = [dict(m) for m in messages]
         for m in msgs:
             if m.get("role") == "developer":
                 m["role"] = "system"
@@ -322,6 +323,12 @@ class Qwen4ChatEncoder:
 
     def to_tokens(self, segments: list[EncodeSegment]) -> list[int]:
         ids: list[int] = []
+        # tokens_for_segment returns the memo's tuple without a list copy for each segment.
+        fast = getattr(self.tok, "tokens_for_segment", None)
+        if fast is not None:
+            for s in segments:
+                ids.extend(fast(s.text, allow_special=s.allow_special))
+            return ids
         for s in segments:
             ids.extend(self.tok.tokenize_segment(s.text, allow_special=s.allow_special))
         return ids
@@ -329,8 +336,10 @@ class Qwen4ChatEncoder:
     def to_tokens_and_labels(self, segments: list[EncodeSegment]) -> tuple[list[int], list[int]]:
         ids: list[int] = []
         labels: list[int] = []
+        fast = getattr(self.tok, "tokens_for_segment", None)
+        getter = fast if fast is not None else self.tok.tokenize_segment
         for s in segments:
-            toks = self.tok.tokenize_segment(s.text, allow_special=s.allow_special)
+            toks = getter(s.text, allow_special=s.allow_special)
             ids.extend(toks)
             labels.extend(toks if s.trainable else [IGNORE_INDEX] * len(toks))
         return ids, labels
@@ -758,11 +767,13 @@ class Qwen4SegmentTokenizer:
         )
 
     MEMO_CHARS = 64 << 20  # text characters held by the segment memo (about 4 sessions of 150K tokens, x2 margin)
-    MEMO_MIN = 256         # shorter segments encode in microseconds: not worth a memo entry
+    MEMO_ENTRIES = 200_000  # also bound entries: short repeated segments hold few characters but take a slot each
+    MEMO_MIN = 8           # a shorter segment encodes through one lookup: keep it inline
 
-    def tokenize_segment(self, text: str, *, allow_special: bool = False) -> list[int]:
+    def tokens_for_segment(self, text: str, *, allow_special: bool = False):
+        """The IDs of one segment: a memo tuple (no copy) or a fresh list. Callers only read it."""
         if not text:
-            return []
+            return ()
         if len(text) < self.MEMO_MIN or len(text) > self.MEMO_CHARS // 4:
             return self._tokenize_segment(text, allow_special)
         key = (allow_special, text)
@@ -770,16 +781,21 @@ class Qwen4SegmentTokenizer:
             hit = self._memo.get(key)
             if hit is not None:
                 self._memo.move_to_end(key)
-                return list(hit)
+                return hit
         ids = self._tokenize_segment(text, allow_special)
         with self._memo_lock:
             if key not in self._memo:
                 self._memo[key] = tuple(ids)
                 self._memo_chars += len(text)
-                while self._memo_chars > self.MEMO_CHARS and self._memo:
-                    (_, old), _ = self._memo.popitem(last=False)
-                    self._memo_chars -= len(old)
+                while ((self._memo_chars > self.MEMO_CHARS or len(self._memo) > self.MEMO_ENTRIES)
+                       and self._memo):
+                    old_key, _ = self._memo.popitem(last=False)
+                    self._memo_chars -= len(old_key[1])
         return ids
+
+    def tokenize_segment(self, text: str, *, allow_special: bool = False) -> list[int]:
+        ids = self.tokens_for_segment(text, allow_special=allow_special)
+        return ids if type(ids) is list else list(ids)
 
     def _tokenize_segment(self, text: str, allow_special: bool) -> list[int]:
         if self._tiktoken is not None:

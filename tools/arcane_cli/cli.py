@@ -98,6 +98,11 @@ def _common(p):
 def parser(repo=None):
     repo = repo or Path(__file__).resolve().parents[2]
     ap = argparse.ArgumentParser(prog="arcane", description=output_text(repo, DESCRIPTION), formatter_class=argparse.RawDescriptionHelpFormatter)
+    try:
+        version = (Path(repo) / "VERSION").read_text().strip() or "unknown"
+    except OSError:
+        version = "unknown"
+    ap.add_argument("--version", action="version", version=f"Arcane {version}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     st = sub.add_parser("setup", help="check, download, build, start, test")
     _common(st)

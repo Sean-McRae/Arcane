@@ -1,5 +1,7 @@
 """Tests of ./arcane setup and ./arcane doctor. No GPU, no network, no sudo, no real /proc or /sys."""
 import ast
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -40,6 +42,16 @@ class Base(unittest.TestCase):
         host = host or wire(self.t, **machine)
         code = cli.main(["setup", *argv], host=host, repo=self.repo)
         return code, host, "\n".join(host.lines)
+
+
+class VersionTest(Base):
+    def test_version_flag_prints_the_release(self):
+        (self.repo / "VERSION").write_text("1.2.3\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+            cli.parser(self.repo).parse_args(["--version"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(out.getvalue().strip(), "Arcane 1.2.3")
 
 
 class DoctorTest(Base):

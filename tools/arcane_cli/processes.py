@@ -82,7 +82,7 @@ def remaining_server(host, s):
     and a server that answers on the configured port. A server of another install on another port does not count."""
     found = arcane_servers(host, s.repo)
     if found:
-        return (f'A Arcane server still runs: {_names(found)}. This tool did not stop it. '
+        return (f'An Arcane server still runs: {_names(found)}. This tool did not stop it. '
                 'Use the terminal, service or container that started it.')
     if host.port_in_use(s.bind, s.port):
         try:  # /health needs no key: never send it (the listener may not be this server)

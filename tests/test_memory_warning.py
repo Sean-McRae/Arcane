@@ -50,6 +50,16 @@ def test_memory_checks_keep_their_fail_level_and_name_the_holders(tmp_path):
     assert 'Arcane does not stop other programs.' in checks['memory-available'].fix
 
 
+def test_a_running_arcane_engine_from_a_container_passes_gpu_free(tmp_path):
+    # The container's engine is Arcane too. A doctor run on that machine must not report it as "another program".
+    host = wire(tmp_path, gtt_used=31000000000)
+    process(host, 254298, 'arcane-qwen4', 1000000, ['drm-client-id:\t7\ndrm-memory-gtt:\t31000000 KiB\n'])
+    checks = {r.id: r for r in doctor.run_checks(host, settings.build(make_repo(tmp_path), host))}
+    assert checks['gpu-free'].status == 'pass'
+    assert 'PID 254298 arcane-qwen4' in checks['gpu-free'].detail
+    assert 'Arcane engine' in checks['gpu-free'].detail
+
+
 def test_other_users_and_unreadable_files_are_skipped(tmp_path):
     host = wire(tmp_path)
     process(host, 4120, 'other', 1000, ['not a DRM file'])

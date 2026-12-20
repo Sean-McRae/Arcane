@@ -22,6 +22,24 @@ and registers the four local halo headers in the layout map.
 
 Every release note and measured result is kept below.
 
+### Server latency, CLI polish (2026-12-19)
+
+- **Qwen4 warm request path (measured 160K-token synthetic conversation, 0.8 MB body):** the segment memo now
+  covers segments from 8 characters (was 256) and also has an entry cap (200,000) beside its 64 MiB character cap;
+  `Qwen4ChatEncoder.to_tokens` reads memo tuples without a per-segment list copy; `normalize_messages` makes shallow
+  message copies instead of `copy.deepcopy`. In-process warm plan + cache-prefix + shared-prefix + marks fell from
+  **18.1 ms to 4.7 ms** (cold 60.9 → 47.5 ms). Local HTTP on the same body: `/tokenize` median **18.2 → 11.6 ms**,
+  `/apply-template` **16.0 → 8.7 ms** (36–45% lower). The token IDs are unchanged; no engine code changed.
+- **Streaming TCP:** the HTTP handler sets `disable_nagle_algorithm = True`, so small SSE token writes are not
+  held for the next packet (matches the production bridge).
+- **CLI:** `./arcane --version` prints the release from `VERSION`; `doctor` treats GPU memory held by a running
+  Arcane engine from a container, another install or a hand-start (process name `arcane` or `arcane-*`) as a pass with
+  the process named, instead of reporting it as another program; fixed "A Arcane server" to "An Arcane server".
+- Tests: added `server/tests/test_qwen4_segment_memo.py`, a container-holder doctor test in
+  `tests/test_memory_warning.py`, and a `--version` CLI test. Full `server/tests` (2,234 passed) and focused CLI tests
+  pass; `make test-fast` cannot build C++ tests here because OpenSSL headers are missing in this environment
+  (unrelated to these Python-only changes).
+
 ## v0.42.11 (2026-12-06)
 
 Release v0.42.11 raises the shared non-strict tool schema node and work budgets so large MCP and agent tool sets

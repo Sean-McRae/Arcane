@@ -489,6 +489,8 @@ def handler_for(service):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "Arcane/0.1"
+        # Stream token deltas are tiny writes; do not let Nagle hold them for the next packet.
+        disable_nagle_algorithm = True
 
         def setup(self):
             super().setup()

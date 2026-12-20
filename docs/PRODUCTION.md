@@ -81,6 +81,24 @@ Gate: 34/34 agent-bench requests, spec probes at 1/2 streams, 150K warm and 44K/
 - **Packed rows 16 + prefill interleave 4:** botH-decoding total +1.6% / +8.8% (64K / 160K tool cells); while one request reads a long prompt, the other writes at 21–26 tok/s instead of 14–15.
 - **Structured output:** xgrammar-guided decoding on `response_format` `json_schema`, `/v1/responses` `text.format`, Anthropic `output_config.format` and strict tools. Host-side per-step mask, exact sampling parity, speculation stays on for unconstrained spans.
 
+### 7. Server CPU path (2026-12-19)
+
+The request path renders and tokenizes the whole conversation several times (plan, cache prefix, shared prefix,
+prefix marks). On a 160K-token synthetic agent conversation (0.8 MB JSON body) the Qwen4 segment memo now starts
+at 8 characters instead of 256 and has an entry cap, `to_tokens` reads memo tuples without per-segment list copies,
+and `normalize_messages` uses shallow message copies instead of `deepcopy`.
+
+| Measurement (local, same body) | Before | After |
+|---|---:|---:|
+| Warm plan + cache-prefix + shared-prefix + marks (in-process) | 18.1 ms | **4.7 ms** |
+| Cold first pass (in-process) | 60.9 ms | **47.5 ms** |
+| `POST /tokenize`, median HTTP latency | 18.2 ms | **11.6 ms** |
+| `POST /apply-template`, median HTTP latency | 16.0 ms | **8.7 ms** |
+
+The emitted token IDs are identical (the memo is a pure function of segment text and `allow_special`). The HTTP
+handler also sets `TCP_NODELAY` for token streams. The new tests are in `server/tests/test_qwen4_segment_memo.py`;
+no engine binary or GPU path changed.
+
 ## Operational notes
 
 - **Always stop gracefully** (`podman stop -t 90 <container>`) so states flush to the SSD tier.
