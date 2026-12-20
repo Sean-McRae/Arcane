@@ -1,0 +1,375 @@
+// Included after Engine. Snapshots never refer to mutable engine storage.
+#pragma once
+#include "conversation_resume.h"
+#include "../layers/cache_storage.h"
+#include "../gfx1151/pinned_allocator.h"
+#include "lazy_snapshot.h"
+#include "snapshot_bytes.h"
+#include <memory>
+#include <span>
+#include <stdexcept>
+
+struct ConversationSnapshot {
+  std::vector<int> hist;
+  RetainedPrefix retained;
+  ConversationResume resume;
+  SnapshotBytes bytes;
+  std::vector<std::pair<int, int>> qsa_layout;
+};
+// a held snapshot whose rows [0, rows) the stream still holds bit for bit (BatchPrefixCache tracks it per slot).
+struct SaveBase {
+  std::shared_ptr<const ConversationSnapshot> snapshot;
+  size_t rows = 0;
+};
+struct ConversationStateIO {
+  // The bytes that a save of `n` rows takes from `base` instead of the device: per trunk QSA layer, K and V rows,
+  // raw key rows (not the compact ring) and the pool blocks below the shared rows. The MTP layer, the fixed-size state
+  // and the stacks are always copied. Empty when the trunk layouts or the base size do not match.
+  struct SharedSpan { const void* pointer; size_t base_offset, bytes; };
+  static constexpr size_t kSharedRowStep = 128;  // a pool block: rows below it share no block with later rows
+  // `n`: the settled rows of the new save (Settled: its length less its pending replay rows, which the last verify
+  // pass wrote after the base was held; a review L3).
+  static size_t Settled(const ConversationResume& r) {
+    const size_t replay = size_t(std::max(r.replay, 0));
+    return r.length > replay ? r.length - replay : 0;
+  }
+  static std::vector<SharedSpan> SharedSpans(const SequenceState& state, size_t n, const SaveBase& base) {
+    if (!base.snapshot) return {};
+    const ConversationSnapshot& held = *base.snapshot;
+    const size_t held_rows = held.hist.size(), replay = size_t(std::max(held.resume.replay, 0));
+    size_t rows = std::min({base.rows, n, held_rows > replay ? held_rows - replay : 0});
+    rows -= rows % kSharedRowStep;
+    if (!rows) return {};
+    auto trunk = held.qsa_layout;
+    std::erase_if(trunk, [](const auto& item) { return item.first == kLayers; });
+    if (trunk != Layout(state, false)) return {};
+    size_t offset = 0;
+    for (const auto& span : state.FixedSpans()) offset += span.bytes;
+    const auto mtp = std::find_if(held.qsa_layout.begin(), held.qsa_layout.end(),
+                                  [](const auto& item) { return item.first == kLayers; });
+    const size_t mpos = size_t(std::max(held.resume.mpos, 0));
+    const size_t mtp_bytes = (mtp != held.qsa_layout.end())
+                                 ? (2 * mpos * 512 * sizeof(__half) + QsaRawSnapshotBytes(mtp->second, mpos) +
+                                    (mpos ? QsaPoolFloats(int(mpos)) * sizeof(float) : 0))
+                                 : 0;
+    bool mtp_accounted = (mtp == held.qsa_layout.end());
+    std::vector<SharedSpan> shared;
+    for (const auto& [l, c] : state.qc) {
+      // Spans() serializes qc in ascending map-key order (0..47, 48=MTP, 1000+=looped QSA).
+      // Account for MTP bytes at key kLayers so looped QSA offsets stay exact (W10-C2).
+      if (!mtp_accounted && l >= kLayers) {
+        offset += mtp_bytes;
+        mtp_accounted = true;
+      }
+      if (l == kLayers) continue;
+      const size_t kv = held_rows * 512 * sizeof(__half), raw = QsaRawSnapshotBytes(c.raw_slots, held_rows);
+      const size_t pool = QsaPoolFloats(int(held_rows)) * sizeof(float);
+      shared.push_back({c.k, offset, rows * 512 * sizeof(__half)});
+      shared.push_back({c.v, offset + kv, rows * 512 * sizeof(__half)});
+      if (!c.raw_slots) shared.push_back({c.ik_raw, offset + 2 * kv, QsaRawSnapshotBytes(0, rows)});
+      shared.push_back({c.ik_pool, offset + 2 * kv + raw, QsaPoolFloats(int(rows)) * sizeof(float)});
+      offset += 2 * kv + raw + pool;
+    }
+    // The rest of the base: trailing MTP rows (when no looped QSA layers >= kLayers exist) and the two stacks.
+    if (!mtp_accounted) offset += mtp_bytes;
+    offset += sizeof(float) * (kMaxRows + 1) * kWide + sizeof(float) * kWide;
+    if (offset != held.bytes.size()) return {};
+    return shared;
+  }
+  // The bytes of those spans that a save shares (whole host chunks only, SnapshotBytes::Compose).
+  static size_t SharedBytes(const SequenceState& state, size_t n, const SaveBase& base) {
+    size_t bytes = 0;
+    for (const auto& span : SharedSpans(state, n, base)) bytes += base.snapshot->bytes.ShareableBytes(span.base_offset, span.bytes);
+    return bytes;
+  }
+  // The chunks of the base that those spans share: the save keeps them, so an eviction of the base does not free them.
+  static std::vector<const void*> SharedOwners(const SequenceState& state, size_t n, const SaveBase& base) {
+    std::vector<const void*> owners;
+    for (const auto& span : SharedSpans(state, n, base)) {
+      const auto more = base.snapshot->bytes.ShareableOwners(span.base_offset, span.bytes);
+      owners.insert(owners.end(), more.begin(), more.end());
+    }
+    return owners;
+  }
+  static void Validate(Engine& e, const SequenceState& state, const ConversationResume& r,
+                       size_t length, float* stk, float* carry, bool require_mtp = true) {
+    const bool owned = std::any_of(e.sequences_.begin(), e.sequences_.end(),
+                                  [&](const auto& s) { return s.get() == &state; });
+    if (!owned || !stk || !carry) throw std::runtime_error("snapshot needs an owned stream and request stacks");
+    if (r.length != length || length > size_t(state.capacity) || r.mpos < 0 || r.mpos > state.mtp_capacity)
+      throw std::runtime_error("invalid conversation snapshot position");
+    if (require_mtp && r.mpos > 0 && !state.qc.contains(kLayers))
+      throw std::runtime_error("snapshot MTP position needs an allocated MTP cache");
+    if (!r.logits.empty() && r.logits.size() != kVocab)
+      throw std::runtime_error("snapshot target logit shape changed");
+  }
+  static std::vector<std::pair<int, int>> Layout(const SequenceState& state, bool include_mtp = true) {
+    std::vector<std::pair<int, int>> layout;
+    for (const auto& [layer, cache] : state.qc) {
+      if (layer == kLayers && !include_mtp) continue;
+      if (cache.raw_slots != 0 && cache.raw_slots != kQsaRawSlots)
+        throw std::runtime_error("unsupported raw cache layout");
+      layout.emplace_back(layer, cache.raw_slots);
+    }
+    return layout;
+  }
+  // The snapshot bytes before the QSA layers (the fixed-size state) and after them (the request stacks), in Spans
+  // order. The NVMe tier's block plan needs them (state_blocks.h); another size there gives one state file.
+  static uint64_t HeadBytes(const SequenceState& state) {
+    uint64_t bytes = 0;
+    for (const auto& span : state.FixedSpans()) bytes += span.bytes;
+    return bytes;
+  }
+  static constexpr uint64_t kTailBytes = sizeof(float) * (kMaxRows + 1) * kWide + sizeof(float) * kWide;
+  static std::vector<DeviceSpan> Spans(const SequenceState& state, size_t n, int mpos,
+                                       float* stk, float* carry, bool include_mtp = true) {
+    std::vector<DeviceSpan> spans;
+    const auto add = [&](void* p, size_t bytes) { if (bytes) spans.push_back({p, bytes}); };
+    for (const auto& span : state.FixedSpans()) add(const_cast<void*>(span.pointer), span.bytes);
+    for (const auto& [l, c] : state.qc) {
+      if (l == kLayers && !include_mtp) continue;
+      const size_t length = l == kLayers ? size_t(mpos) : n;
+      // The sizes of the NVMe tier's block plan (state_blocks.h): one formula for both.
+      const auto sizes = QsaSnapshotSpans(0, c.raw_slots, length);
+      add(c.k, sizes[0].bytes);
+      add(c.v, sizes[1].bytes);
+      add(c.ik_raw, sizes[2].bytes);
+      add(c.ik_pool, sizes[3].bytes);
+    }
+    add(stk, sizeof(float) * (kMaxRows + 1) * kWide);
+    add(carry, sizeof(float) * kWide);
+    return spans;
+  }
+  // The MTP rows that a restore allocates the MTP cache for (the snapshot holds them; the stream does not yet).
+  static size_t MtpBytes(const SequenceState& state, size_t n) {
+    return n * 2048 + QsaRawSnapshotBytes(state.compact_state ? kQsaRawSlots : 0, n) + QsaPoolFloats(int(n)) * sizeof(float);
+  }
+  // The bytes that Save copies for `rows` rows of this stream, with MTP rows up to `rows` when `mtp`, also before the
+  // stream has its MTP cache.
+  static size_t SaveBytes(const SequenceState& state, size_t rows, bool mtp) {
+    rows = std::min(rows, size_t(state.capacity));
+    const size_t mpos = mtp ? std::min(rows, size_t(state.mtp_capacity)) : 0;
+    size_t bytes = 0;
+    for (const auto& span : Spans(state, rows, int(mpos), nullptr, nullptr)) bytes += span.bytes;
+    if (mpos && !state.qc.contains(kLayers)) bytes += MtpBytes(state, mpos);
+    return bytes;
+  }
+  static size_t Bytes(Engine& e, const SequenceState& state, const ConversationResume& r,
+                      float* stk, float* carry) {
+    return BytesAt(e, state, r, state.hist.size(), stk, carry);
+  }
+  // The bytes of a save of the first `length` rows (a Frontier point below the stream's rows, slot_checkpoint_io.h).
+  static size_t BytesAt(Engine& e, const SequenceState& state, const ConversationResume& r, size_t length,
+                        float* stk, float* carry) {
+    Validate(e, state, r, length, stk, carry);
+    size_t bytes = sizeof(ConversationSnapshot) + length * sizeof(int) * 2;
+    bytes += r.logits.size() * sizeof(float) + r.pending_tokens.size() * sizeof(int);
+    bytes += Layout(state).size() * sizeof(std::pair<int, int>);
+    for (const auto& span : Spans(state, r.length, r.mpos, stk, carry)) bytes += span.bytes;
+    return bytes;
+  }
+  // With `base`, the snapshot shares the base's whole chunks of SharedSpans and copies only the other bytes.
+  static std::shared_ptr<const ConversationSnapshot> Save(Engine& e, const SequenceState& state,
+      const ConversationResume& r, float* stk, float* carry, const SaveBase& base = {}) {
+    return SaveAt(e, state, r, stk, carry, base, state.hist, state.retained, {});
+  }
+  // A span of the stream whose bytes a save reads from another device buffer of the same size.
+  struct SpanSource { const void* live; const void* source; size_t bytes; };
+  // Points each span of `spans` that `sources` names at its other buffer (SaveAt; SlotCheckpointIO::CopyTo).
+  static void UseSources(std::vector<DeviceSpan>& spans, std::span<const SpanSource> sources) {
+    for (auto& span : spans)
+      for (const auto& source : sources)
+        if (span.pointer == source.live) {
+          if (span.bytes != source.bytes) throw std::logic_error("snapshot span source has another size");
+          span.pointer = source.source;
+        }
+  }
+  // Save of the first `hist.size()` rows, with the host-side history and counters of that state, and some spans
+  // read from `sources` (a Frontier point: SlotCheckpointIO::SaveFrom). The other spans are the stream's own.
+  static std::shared_ptr<const ConversationSnapshot> SaveAt(Engine& e, const SequenceState& state,
+      const ConversationResume& r, float* stk, float* carry, const SaveBase& base, std::span<const int> hist,
+      const RetainedPrefix& retained, std::span<const SpanSource> sources) {
+    Validate(e, state, r, hist.size(), stk, carry);
+    auto snapshot = std::make_shared<ConversationSnapshot>();
+    snapshot->hist.assign(hist.begin(), hist.end());
+    snapshot->retained = retained;
+    snapshot->resume = r;
+    snapshot->qsa_layout = Layout(state);
+    auto spans = Spans(state, r.length, r.mpos, stk, carry);
+    UseSources(spans, sources);
+    const auto shared = SharedSpans(state, Settled(r), base);
+    if (shared.empty()) {
+      size_t total = 0;
+      for (const auto& span : spans) total += span.bytes;
+      snapshot->bytes = SnapshotBytes(total);
+      // Publish only a complete snapshot before decode or a following request can overwrite its source: the copy waits.
+      CopySnapshotSpans(spans, snapshot->bytes, true);
+      return snapshot;
+    }
+    std::vector<SnapshotBytes::Part> parts;
+    for (const auto& span : spans) {
+      const auto found = std::find_if(shared.begin(), shared.end(), [&](const auto& item) { return item.pointer == span.pointer; });
+      if (found == shared.end() || !found->bytes) {
+        parts.push_back({span.pointer, span.bytes});
+        continue;
+      }
+      parts.push_back({span.pointer, found->bytes, &base.snapshot->bytes, found->base_offset});
+      if (span.bytes > found->bytes)
+        parts.push_back({static_cast<const uint8_t*>(span.pointer) + found->bytes, span.bytes - found->bytes});
+    }
+    std::vector<SnapshotRange> copies;
+    snapshot->bytes = SnapshotBytes::Compose(parts, copies);
+    CopySnapshotRanges(copies, snapshot->bytes, true);
+    return snapshot;
+  }
+  // the full blocks of a slot tail that a direct disk write may read from the device later.
+  struct LazyPlan {
+    std::vector<StreamRange> intervals;  // snapshot byte ranges (lane 0 blocks below the settled rows), merged
+    uint64_t bytes = 0;                   // their total
+    size_t rows = 0;                      // the rows that they cover: a slot write below it ends the plan
+  };
+  // The plan for a slot whose rows [0, Settled) stay as they are (a resumed Release). `head` and `tail` are the disk's
+  // block geometry (StateDiskOptions). Empty when the geometry gives no full block.
+  static LazyPlan PlanLazy(const SequenceState& state, const ConversationResume& r, size_t block_rows, uint64_t head,
+                           uint64_t tail) {
+    LazyPlan plan;
+    SnapshotGeometry geometry;
+    const auto layout = Layout(state);  // the geometry holds a view of it
+    geometry.layout = layout;
+    geometry.rows = r.length;
+    geometry.mpos = size_t(std::max(r.mpos, 0));
+    geometry.head = head;
+    geometry.tail = tail;
+    for (const auto& span : Spans(state, r.length, r.mpos, nullptr, nullptr)) geometry.total += span.bytes;
+    const size_t settled = Settled(r);
+    plan.intervals = LazyIntervals(geometry, block_rows, settled);
+    plan.bytes = LazyBytesOf(plan.intervals);
+    if (plan.bytes) plan.rows = settled / block_rows * block_rows;
+    return plan;
+  }
+  // A save whose `plan` ranges stay on the device: the snapshot reads them through `source` when a user walks it. The
+  // rest is copied now (the copy waits for the stream, so the rows that the lazy reads see are final). No base.
+  static std::shared_ptr<const ConversationSnapshot> SaveLazy(Engine& e, const SequenceState& state,
+      const ConversationResume& r, float* stk, float* carry, const LazyPlan& plan,
+      const std::shared_ptr<LazySource>& source, bool shadow = false) {
+    Validate(e, state, r, state.hist.size(), stk, carry);
+    auto snapshot = std::make_shared<ConversationSnapshot>();
+    snapshot->hist.assign(state.hist.begin(), state.hist.end());
+    snapshot->retained = state.retained;
+    snapshot->resume = r;
+    snapshot->qsa_layout = Layout(state);
+    const auto spans = Spans(state, r.length, r.mpos, stk, carry);
+    const auto parts = SplitLazyParts(spans, plan.intervals, source);
+    // Shadow mode (ARCANE_LAZY_SHADOW, soaks): the eager copy of the lazy rows, as the old path took it. LazySource compares
+    // each piece that the writer reads with it.
+    if (shadow)
+      for (const auto& part : parts)
+        if (part.lazy) source->AddShadow(part.device, DeviceShadowCopy(part.device, part.bytes));
+    std::vector<SnapshotRange> copies;
+    snapshot->bytes = SnapshotBytes::Compose(parts, copies);
+    CopySnapshotRanges(copies, snapshot->bytes, true);
+    return snapshot;
+  }
+  // Part B: the trunk blocks [0, blocks) of a save of `length` rows, as snapshot ranges (the
+  // ranges that StateDisk::SpillDerived takes from the base state). Empty when the geometry gives no full block.
+  static std::vector<StreamRange> DerivedIntervals(const SequenceState& state, const ConversationResume& r, size_t block_rows,
+                                                   uint64_t head, uint64_t tail, size_t blocks) {
+    SnapshotGeometry geometry;
+    const auto layout = Layout(state);  // the geometry holds a view of it
+    geometry.layout = layout;
+    geometry.rows = r.length;
+    geometry.mpos = size_t(std::max(r.mpos, 0));
+    geometry.head = head;
+    geometry.tail = tail;
+    for (const auto& span : Spans(state, r.length, r.mpos, nullptr, nullptr)) geometry.total += span.bytes;
+    return LazyIntervals(geometry, block_rows, blocks * block_rows);
+  }
+  // SaveAt's spans with `sources`, where a source may also lie inside a span (the open pool block of a point off the
+  // 128-row grid, slot_checkpoint_io.h): the span splits there, and the source gives the bytes that the span holds of it.
+  static std::vector<DeviceSpan> SplitAtSources(const std::vector<DeviceSpan>& spans, std::span<const SpanSource> sources) {
+    std::vector<DeviceSpan> out;
+    for (const auto& span : spans) {
+      const auto* base = static_cast<const uint8_t*>(span.pointer);
+      std::vector<const SpanSource*> inside;
+      for (const auto& source : sources) {
+        const auto* live = static_cast<const uint8_t*>(source.live);
+        if (live >= base && live < base + span.bytes) inside.push_back(&source);
+      }
+      std::sort(inside.begin(), inside.end(), [](const SpanSource* a, const SpanSource* b) { return a->live < b->live; });
+      size_t done = 0;
+      for (const SpanSource* source : inside) {
+        const size_t at = size_t(static_cast<const uint8_t*>(source->live) - base);
+        if (at < done) throw std::logic_error("snapshot span sources overlap");
+        if (at > done) out.push_back({base + done, at - done});
+        const size_t bytes = std::min(source->bytes, span.bytes - at);
+        out.push_back({source->source, bytes});
+        done = at + bytes;
+      }
+      if (done < span.bytes) out.push_back({base + done, span.bytes - done});
+    }
+    return out;
+  }
+  // Part B: a save of the first `hist.size()` rows for a derived disk state. The `derived` ranges stay on the device
+  // behind `source` (the disk writer takes those blocks from the base state and never reads them); `sources` give the
+  // bytes at the point (SlotCheckpointIO::SaveDerived). The rest is copied now.
+  static std::shared_ptr<const ConversationSnapshot> SaveDerivedAt(Engine& e, const SequenceState& state,
+      const ConversationResume& r, float* stk, float* carry, std::span<const int> hist, const RetainedPrefix& retained,
+      std::span<const SpanSource> sources, std::span<const StreamRange> derived, const std::shared_ptr<LazySource>& source) {
+    Validate(e, state, r, hist.size(), stk, carry);
+    auto snapshot = std::make_shared<ConversationSnapshot>();
+    snapshot->hist.assign(hist.begin(), hist.end());
+    snapshot->retained = retained;
+    snapshot->resume = r;
+    snapshot->qsa_layout = Layout(state);
+    const auto spans = SplitAtSources(Spans(state, r.length, r.mpos, stk, carry), sources);
+    const auto parts = SplitLazyParts(spans, derived, source);
+    std::vector<SnapshotRange> copies;
+    snapshot->bytes = SnapshotBytes::Compose(parts, copies);
+    CopySnapshotRanges(copies, snapshot->bytes, true);
+    return snapshot;
+  }
+  static ConversationResume Restore(Engine& e, SequenceState& state, const ConversationSnapshot& snapshot,
+                                    float* stk, float* carry) {
+    Validate(e, state, snapshot.resume, snapshot.hist.size(), stk, carry, false);
+    const bool mtp = std::any_of(snapshot.qsa_layout.begin(), snapshot.qsa_layout.end(),
+                               [](const auto& item) { return item.first == kLayers; });
+    auto trunk_layout = snapshot.qsa_layout;
+    std::erase_if(trunk_layout, [](const auto& item) { return item.first == kLayers; });
+    if (trunk_layout != Layout(state, false) || (snapshot.resume.mpos > 0 && !mtp))
+      throw std::runtime_error("snapshot cache layout or MTP presence changed");
+    if (mtp) {
+      auto expected = Layout(state, false);
+      expected.emplace_back(kLayers, state.compact_state ? kQsaRawSlots : 0);
+      std::sort(expected.begin(), expected.end());
+      if (expected != snapshot.qsa_layout) throw std::runtime_error("snapshot raw cache layout changed");
+    }
+    size_t total = 0;
+    for (const auto& span : Spans(state, snapshot.hist.size(), snapshot.resume.mpos, stk, carry, mtp))
+      total += span.bytes;
+    if (mtp && !state.qc.contains(kLayers) && snapshot.resume.mpos > 0) total += MtpBytes(state, snapshot.resume.mpos);
+    if (total != snapshot.bytes.size()) throw std::runtime_error("snapshot state layout changed");
+    if (mtp && !state.qc.contains(kLayers)) e.EnsureMtpCache(state, 0);
+    const auto spans = Spans(state, snapshot.hist.size(), snapshot.resume.mpos, stk, carry, mtp);
+    state.Reset();
+    CopySnapshotSpans(spans, snapshot.bytes, false);
+    state.gdn_lazy = true;  // the saved GDN state may hold a lazy scale
+    [](auto& s) {
+      if constexpr (requires { s.gdn_bf16; }) s.gdn_bf16 = false;
+      if constexpr (requires { s.gdn_bf16_unknown; }) s.gdn_bf16_unknown = true;
+    }(state);
+    state.hist = snapshot.hist;
+    state.retained = snapshot.retained;
+    if (!snapshot.resume.logits.empty()) {
+      const PinnedVector<float> logits(snapshot.resume.logits.begin(), snapshot.resume.logits.end());
+      HIP_OK(hipMemcpy(e.logits_, logits.data(), sizeof(float) * kVocab, hipMemcpyHostToDevice));
+    }
+    // RunGen rebuilds the request's proposal head before restore. Another request's
+    // observed suffix must not change proposal probabilities or mapping ownership.
+    return snapshot.resume;
+  }
+  // Restore's MTP step for a slot write with no snapshot (SlotCheckpointIO::CopyTo): Engine::EnsureMtpCache is
+  // private, and this struct is its friend.
+  static void EnsureMtpCache(Engine& e, SequenceState& state) {
+    if (!state.qc.contains(kLayers)) e.EnsureMtpCache(state, 0);
+  }
+};

@@ -1,0 +1,192 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 500" width="1600" height="500" role="img" aria-label="Arcane — Arcane-native inference for AMD Strix Halo">
+  <defs>
+    <style>
+      @import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@600;800;900&amp;family=Inter:wght@400;500;600;700&amp;display=swap');
+      .serif { font-family: 'Cinzel', 'Trajan Pro', 'DejaVu Serif', Georgia, serif; }
+      .sans { font-family: 'Inter', 'Segoe UI', 'DejaVu Sans', Arial, sans-serif; }
+    </style>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#050314"/>
+      <stop offset="0.45" stop-color="#10082f"/>
+      <stop offset="0.78" stop-color="#1b0f4a"/>
+      <stop offset="1" stop-color="#081a3d"/>
+    </linearGradient>
+    <radialGradient id="neb1" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#7c5cff" stop-opacity="0.55"/>
+      <stop offset="0.5" stop-color="#5b2fc4" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#050314" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="neb2" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#38c8ff" stop-opacity="0.45"/>
+      <stop offset="0.55" stop-color="#1b5fbf" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#050314" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="neb3" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#e060ff" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#050314" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="word" x1="0" y1="0.1" x2="1" y2="0.9">
+      <stop offset="0" stop-color="#9ef2ff"/>
+      <stop offset="0.35" stop-color="#9d8bff"/>
+      <stop offset="0.7" stop-color="#d985ff"/>
+      <stop offset="1" stop-color="#7fe6ff"/>
+    </linearGradient>
+    <linearGradient id="line" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#5fe4ff" stop-opacity="0"/>
+      <stop offset="0.25" stop-color="#5fe4ff"/>
+      <stop offset="0.65" stop-color="#a678ff"/>
+      <stop offset="1" stop-color="#e06bff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5fe4ff"/>
+      <stop offset="0.5" stop-color="#8b6bff"/>
+      <stop offset="1" stop-color="#e06bff"/>
+    </linearGradient>
+    <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5fe4ff"/>
+      <stop offset="0.45" stop-color="#7c6bff"/>
+      <stop offset="1" stop-color="#e06bff"/>
+    </linearGradient>
+    <radialGradient id="orb" cx="0.5" cy="0.4" r="0.62">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.3" stop-color="#c4f4ff"/>
+      <stop offset="0.68" stop-color="#7c6bff"/>
+      <stop offset="1" stop-color="#24105e"/>
+    </radialGradient>
+    <radialGradient id="corehalo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#b78bff" stop-opacity="0.65"/>
+      <stop offset="0.45" stop-color="#6a3fe0" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#050314" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="7" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="softglow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="3" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <!-- backdrop -->
+  <rect width="1600" height="500" fill="url(#bg)"/>
+  <ellipse cx="1230" cy="230" rx="520" ry="420" fill="url(#neb1)"/>
+  <ellipse cx="340" cy="470" rx="520" ry="320" fill="url(#neb2)"/>
+  <ellipse cx="1520" cy="60" rx="360" ry="300" fill="url(#neb3)"/>
+
+  <!-- star field -->
+  <g fill="#e9e2ff">
+    <circle cx="84" cy="60" r="1.6" opacity="0.8"/><circle cx="182" cy="38" r="1.1" opacity="0.6"/>
+    <circle cx="268" cy="76" r="1.8" opacity="0.7"/><circle cx="436" cy="46" r="1.2" opacity="0.6"/>
+    <circle cx="588" cy="86" r="1.6" opacity="0.5"/><circle cx="742" cy="42" r="1.1" opacity="0.6"/>
+    <circle cx="884" cy="94" r="1.5" opacity="0.55"/><circle cx="1046" cy="56" r="1.2" opacity="0.6"/>
+    <circle cx="1184" cy="92" r="1.9" opacity="0.7"/><circle cx="1340" cy="44" r="1.2" opacity="0.55"/>
+    <circle cx="1488" cy="88" r="1.7" opacity="0.7"/><circle cx="1546" cy="168" r="1.1" opacity="0.5"/>
+    <circle cx="1502" cy="398" r="1.6" opacity="0.55"/><circle cx="1376" cy="452" r="1.2" opacity="0.5"/>
+    <circle cx="1018" cy="432" r="1.5" opacity="0.5"/><circle cx="706" cy="462" r="1.2" opacity="0.45"/>
+    <circle cx="520" cy="426" r="1.4" opacity="0.45"/><circle cx="362" cy="462" r="1.1" opacity="0.4"/>
+  </g>
+
+  <!-- constellation lines, faint -->
+  <g stroke="#8b6bff" stroke-width="1" opacity="0.25" fill="none">
+    <path d="M436 46 L588 86 L742 42 L884 94 L1046 56"/>
+    <path d="M1184 92 L1340 44 L1488 88 L1546 168"/>
+    <path d="M182 38 L268 76 L436 46"/>
+    <path d="M1376 452 L1502 398 L1546 168"/>
+  </g>
+
+  <!-- right-side arcane sigil -->
+  <g transform="translate(1352 250) scale(0.82)">
+    <circle r="215" fill="url(#corehalo)"/>
+    <g fill="none" stroke="url(#ring)" stroke-linecap="round">
+      <circle r="176" stroke-width="3.2" stroke-dasharray="196 36 118 40" opacity="0.85"/>
+      <circle r="156" stroke-width="1.4" stroke-dasharray="5 10" opacity="0.5"/>
+      <circle r="128" stroke-width="1.6" stroke-dasharray="44 18 12 18" opacity="0.55"/>
+    </g>
+    <!-- rune ticks around the ring -->
+    <g stroke="#b9a6ff" stroke-width="2" opacity="0.7">
+      <line x1="0" y1="-196" x2="0" y2="-184"/><line x1="196" y1="0" x2="184" y2="0"/>
+      <line x1="0" y1="196" x2="0" y2="184"/><line x1="-196" y1="0" x2="-184" y2="0"/>
+      <line x1="138" y1="-138" x2="130" y2="-130"/><line x1="138" y1="138" x2="130" y2="130"/>
+      <line x1="-138" y1="138" x2="-130" y2="130"/><line x1="-138" y1="-138" x2="-130" y2="-130"/>
+    </g>
+    <g filter="url(#glow)">
+      <!-- eight-point arcane star -->
+      <path d="M0 -166 L31 -71 L126 -40 L71 31 L126 40 L31 71 L0 166 L-31 71 L-126 40 L-71 31 L-126 -40 L-31 -71 Z"
+            fill="none" stroke="url(#lg)" stroke-width="4" stroke-linejoin="round" opacity="0.9"/>
+      <path d="M0 -142 L27 -61 L108 -34 L61 27 L108 34 L27 61 L0 142 L-27 61 L-108 34 L-61 27 L-108 -34 L-27 -61 Z"
+            fill="url(#lg)" fill-opacity="0.13" stroke="url(#ring)" stroke-width="2.4" stroke-linejoin="round"/>
+    </g>
+    <!-- inner rotated diamond -->
+    <path d="M0 -92 L92 0 L0 92 L-92 0 Z" fill="none" stroke="#c9b8ff" stroke-width="1.8" opacity="0.55"/>
+    <path d="M0 -64 L64 0 L0 64 L-64 0 Z" fill="#150b3d" fill-opacity="0.65" stroke="url(#ring)" stroke-width="1.5"/>
+    <!-- core orb -->
+    <circle r="44" fill="url(#orb)" filter="url(#glow)"/>
+    <circle r="54" fill="none" stroke="#a8e6ff" stroke-width="1.8" opacity="0.65"/>
+    <circle r="44" fill="none" stroke="#ffffff" stroke-width="1" opacity="0.45"/>
+    <!-- orbit sparks -->
+    <g fill="#d9f6ff">
+      <circle cx="0" cy="-176" r="5"/>
+      <circle cx="176" cy="0" r="4" fill="#edc2ff"/>
+      <circle cx="0" cy="176" r="5"/>
+      <circle cx="-176" cy="0" r="4" fill="#edc2ff"/>
+    </g>
+    <g fill="#ffffff" opacity="0.9">
+      <circle cx="104" cy="-104" r="3"/><circle cx="-118" cy="92" r="2.4"/>
+      <circle cx="92" cy="128" r="2.6"/><circle cx="-96" cy="-126" r="2.2"/>
+    </g>
+  </g>
+
+  <!-- logo mark, left -->
+  <g transform="translate(96 112) scale(0.66)">
+    <circle cx="128" cy="128" r="118" fill="none" stroke="url(#ring)" stroke-width="3" stroke-dasharray="150 30 90 30" opacity="0.9"/>
+    <g filter="url(#glow)">
+      <path d="M128 26 L151 105 L230 128 L151 151 L128 230 L105 151 L26 128 L105 105 Z"
+            fill="url(#lg)" fill-opacity="0.18" stroke="url(#lg)" stroke-width="6" stroke-linejoin="round"/>
+      <path d="M128 58 L143 113 L198 128 L143 143 L128 198 L113 143 L58 128 L113 113 Z"
+            fill="none" stroke="url(#ring)" stroke-width="2.6" stroke-linejoin="round" transform="rotate(45 128 128)"/>
+    </g>
+    <path d="M128 78 L178 128 L128 178 L78 128 Z" fill="none" stroke="#d6c9ff" stroke-width="2.4" opacity="0.7"/>
+    <circle cx="128" cy="128" r="27" fill="url(#orb)" filter="url(#glow)"/>
+    <circle cx="128" cy="128" r="34" fill="none" stroke="#a8e6ff" stroke-width="1.6" opacity="0.6"/>
+  </g>
+
+  <!-- wordmark -->
+  <text x="312" y="210" class="serif" font-size="148" font-weight="800" letter-spacing="12" fill="url(#word)" filter="url(#softglow)">ARCANE</text>
+
+  <!-- eyebrow -->
+  <g class="sans">
+    <text x="318" y="252" font-size="18" font-weight="600" letter-spacing="5" fill="#bfe9ff">ARCANE-NATIVE INFERENCE FOR AMD STRIX HALO</text>
+  </g>
+  <rect x="318" y="280" width="860" height="2" fill="url(#line)"/>
+  <g class="sans">
+    <text x="318" y="322" font-size="23" font-weight="500" fill="#d9d2f5">Lossless speculation  ·  1M context  ·  Tiered state cache</text>
+    <text x="318" y="355" font-size="23" font-weight="500" fill="#b9b0dd">EXL3 &amp; FP8 on Radeon 8060S  ·  OpenAI + Anthropic API</text>
+  </g>
+
+  <!-- bottom chips -->
+  <g class="sans" font-size="16" font-weight="600" letter-spacing="1.5">
+    <g transform="translate(318 396)">
+      <rect width="164" height="40" rx="20" fill="#1b1147" fill-opacity="0.8" stroke="#6b4cd6" stroke-opacity="0.7"/>
+      <text x="82" y="26" text-anchor="middle" fill="#cfeaff">QWEN4-35B-A3B</text>
+    </g>
+    <g transform="translate(498 396)">
+      <rect width="156" height="40" rx="20" fill="#1b1147" fill-opacity="0.8" stroke="#4d7fe0" stroke-opacity="0.7"/>
+      <text x="78" y="26" text-anchor="middle" fill="#cfeaff">EXL3 · FP8</text>
+    </g>
+    <g transform="translate(670 396)">
+      <rect width="168" height="40" rx="20" fill="#1b1147" fill-opacity="0.8" stroke="#9d5ee0" stroke-opacity="0.7"/>
+      <text x="84" y="26" text-anchor="middle" fill="#efd9ff">GFX1151 · ROCm</text>
+    </g>
+    <g transform="translate(854 396)">
+      <rect width="184" height="40" rx="20" fill="#1b1147" fill-opacity="0.8" stroke="#57b9e8" stroke-opacity="0.7"/>
+      <text x="92" y="26" text-anchor="middle" fill="#d6f3ff">OPENAI + ANTHROPIC</text>
+    </g>
+  </g>
+
+  <!-- corner rune brackets -->
+  <g fill="none" stroke="#a89bff" stroke-width="2" opacity="0.5">
+    <path d="M30 62 V34 H58"/><path d="M1570 62 V34 H1542"/>
+    <path d="M30 438 V466 H58"/><path d="M1570 438 V466 H1542"/>
+  </g>
+</svg>

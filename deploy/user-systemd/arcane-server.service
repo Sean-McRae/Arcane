@@ -1,0 +1,30 @@
+# Written by ./arcane service install (Arcane @VERSION@). Run that command again to change it; do not edit.
+[Unit]
+Description=Arcane LLM server on @BIND@:@PORT@
+Documentation=file://@REPO@/docs/QUICKSTART.md
+StartLimitIntervalSec=15min
+StartLimitBurst=4
+
+[Service]
+Type=notify
+NotifyAccess=main
+WorkingDirectory=@REPO@
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre="@VENV_PY@" -I "@REPO@/arcane" doctor --for start --quiet
+ExecStart="@EXEC_START@" --systemd
+TimeoutStartSec=@START_TIMEOUT@
+TimeoutStopSec=120s
+KillMode=control-group
+WatchdogSec=30s
+WatchdogSignal=SIGKILL
+Restart=on-failure
+RestartSec=5s
+RestartPreventExitStatus=2 4 78
+LimitCORE=0
+LimitNOFILE=65536
+UMask=0077
+NoNewPrivileges=yes
+SyslogIdentifier=arcane
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 350" width="760" height="350" role="img" aria-label="Grouped bar chart: Arcane production tuning, aggregate decode throughput in tokens per second at 1, 2 and 4 concurrent streams: before 69.6, 105.9, 152.8; after 123.8, 181.8, 223.4. Measured on Radeon 8060S." font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<rect x="0.5" y="0.5" width="759" height="349" rx="10" fill="#faf8ff" stroke="#cdc2ee"/>
+<text x="22" y="34" font-size="18" font-weight="700" fill="#1a1238">Arcane production tuning: aggregate decode throughput</text>
+<text x="22" y="56" font-size="13" fill="#5a4f85">Qwen4-35B-A3B · neutral bench · tokens/s at 1 / 2 / 4 concurrent streams</text>
+<line x1="74" y1="288.0" x2="730" y2="288.0" stroke="#ebe5fb" stroke-width="1"/>
+<line x1="74" y1="249.6" x2="730" y2="249.6" stroke="#ebe5fb" stroke-width="1"/>
+<text x="64" y="253.6" font-size="12" text-anchor="end" fill="#5a4f85">50</text>
+<line x1="74" y1="211.2" x2="730" y2="211.2" stroke="#ebe5fb" stroke-width="1"/>
+<text x="64" y="215.2" font-size="12" text-anchor="end" fill="#5a4f85">100</text>
+<line x1="74" y1="172.8" x2="730" y2="172.8" stroke="#ebe5fb" stroke-width="1"/>
+<text x="64" y="176.8" font-size="12" text-anchor="end" fill="#5a4f85">150</text>
+<line x1="74" y1="134.4" x2="730" y2="134.4" stroke="#ebe5fb" stroke-width="1"/>
+<text x="64" y="138.4" font-size="12" text-anchor="end" fill="#5a4f85">200</text>
+<line x1="74" y1="96.0" x2="730" y2="96.0" stroke="#ebe5fb" stroke-width="1"/>
+<text x="64" y="100.0" font-size="12" text-anchor="end" fill="#5a4f85">250</text>
+<text x="738" y="34" font-size="12" text-anchor="end" fill="#5a4f85">tokens/s</text>
+<rect x="554" y="46" width="12" height="12" rx="3" fill="#b8acdf"/>
+<text x="572" y="56" font-size="12" fill="#5a4f85">before</text>
+<rect x="632" y="46" width="12" height="12" rx="3" fill="url(#gnew)"/>
+<text x="650" y="56" font-size="12" fill="#5a4f85">Arcane stack</text>
+<defs><linearGradient id="gnew" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#a78bfa"/></linearGradient></defs>
+<rect x="125.3" y="234.5" width="54" height="53.5" rx="5" fill="#b8acdf"/>
+<text x="152.3" y="227.5" font-size="13" font-weight="700" text-anchor="middle" fill="#1a1238">69.6</text>
+<rect x="187.3" y="192.9" width="54" height="95.1" rx="5" fill="url(#gnew)"/>
+<text x="214.3" y="185.9" font-size="13" font-weight="700" text-anchor="middle" fill="#1a1238">123.8</text>
+<text x="183.3" y="310" font-size="13" font-weight="600" text-anchor="middle" fill="#1a1238">1 stream</text>
+<text x="183.3" y="328" font-size="12" text-anchor="middle" fill="#a78bfa">+78%</text>
+<rect x="344.0" y="206.7" width="54" height="81.3" rx="5" fill="#b8acdf"/>
+<text x="371.0" y="199.7" font-size="13" font-weight="700" text-anchor="middle" fill="#1a1238">105.9</text>
+<rect x="406.0" y="148.4" width="54" height="139.6" rx="5" fill="url(#gnew)"/>
+<text x="433.0" y="141.4" font-size="13" font-weight="700" text-anchor="middle" fill="#1a1238">181.8</text>
+<text x="402.0" y="310" font-size="13" font-weight="600" text-anchor="middle" fill="#1a1238">2 streams</text>
+<text x="402.0" y="328" font-size="12" text-anchor="middle" fill="#a78bfa">+72%</text>
+<rect x="562.7" y="170.6" width="54" height="117.4" rx="5" fill="#b8acdf"/>
+<text x="589.7" y="163.6" font-size="13" font-weight="700" text-anchor="middle" fill="#1a1238">152.8</text>
+<rect x="624.7" y="116.4" width="54" height="171.6" rx="5" fill="url(#gnew)"/>
+<text x="651.7" y="109.4" font-size="13" font-weight="700" text-anchor="middle" fill="#1a1238">223.4</text>
+<text x="620.7" y="310" font-size="13" font-weight="600" text-anchor="middle" fill="#1a1238">4 streams</text>
+<text x="620.7" y="328" font-size="12" text-anchor="middle" fill="#a78bfa">+46%</text>
+<text x="22" y="338" font-size="11" fill="#5a4f85">Radeon 8060S (gfx1151) · Qwen4-35B-A3B EXL3 + vision + abliteration · BF16 MTP drafts + MtpSpans fix · 2026-12-04/19</text>
+</svg>

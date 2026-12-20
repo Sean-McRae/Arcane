@@ -1,0 +1,68 @@
+import hashlib
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+ROOT=pathlib.Path(__file__).resolve().parents[1]
+
+
+class SharedFirstTests(unittest.TestCase):
+    def test_rotation_keeps_all_fields_and_old_input(self):
+        source=r'''
+#include "engine/layers/moe_shared_first.h"
+#include <cassert>
+struct Item {int job,s,b0,nb;bool operator==(const Item&)const=default;};
+int main() {
+  for(int jobs:{2,22,82,162,324})for(int shared:{1,2}) {
+    std::vector<Item> original;
+    for(int job=0;job<jobs;++job)for(int b=0;b<40;b+=16)
+      original.push_back({job,1,b,std::min(16,40-b)});
+    const auto before=original;
+    const int first=jobs-shared;
+    const auto result=arcane::MoeSharedFirstItems(original,first);
+    std::vector<Item> expected;
+    for(const auto& item:original)if(item.job>=first)expected.push_back(item);
+    for(const auto& item:original)if(item.job<first)expected.push_back(item);
+    assert(result==expected);assert(original==before);
+    assert(arcane::MoeSharedFirstItems(original,-1)==original);
+    assert(arcane::MoeSharedFirstItems(original,jobs)==original);
+    assert(arcane::MoeSharedFirstItems(original,0)==original);
+  }
+}
+'''
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d);(p/"test.cc").write_text(source)
+            result=subprocess.run(["g++","-std=c++20","-O2","-I",str(ROOT),str(p/"test.cc"),"-o",str(p/"test")],capture_output=True,text=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            subprocess.run([str(p/"test")],check=True)
+
+    def test_device_header_matches_pinned_abliterate(self):
+        # A moving remote ref cannot identify the device code used by this packet.
+        # Repinned on purpose for the StoreY switch; the stock
+        # instantiation passed tools/gates.py against arcane-t8 (gates-stock-c8).
+        # Repinned on purpose by the decode-kernel work (input slots, chunked staging,
+        # packed passes, padded last shared chunk); its gates run against
+        # arcane-t12. Repinned on purpose by dead-kern104: the bench-only
+        # kernels and their helpers moved to bench/kernels/moe_rows.h; every
+        # remaining kernel keeps its ISA. Repinned on purpose
+        # by packs: MoeFusedKernelWide (KS 7/8) and TileDwords; isa_same against train 23
+        # shows every MoeFusedKernel unchanged. Repinned on purpose by packs
+        # (KS 6 in MoeFusedKernelWide for 2.18 and 2.68).
+        # Repinned on purpose for v0.41.0 modular TU guards (#ifdef MODULAR_BUILD declarations only; default
+        # non-modular Make build preprocesses and compiles identical MoE kernel ISA).
+        # Repinned on purpose by Qwen4 geometry generalization (constexpr kMidBlocks = kMoeInter / 128 and
+        # kCombBlocks = kHidden / 128; Flash-Next compiles identical constants 5 and 20 with identical MoE ISA).
+        # Repinned on purpose by Wht128Dpp in MoeRowsInSlots/MoeFused/MoeRowsCombine (bit-exact wave-uniform
+        # DPP Hadamard replacing LDS ds_bpermute; verified 128/128 exact tokens and -0.045 ms/fwd on Qwen4 EXL3).
+        # Repinned on purpose by the Arcane fork rebrand/header move (no device code change).
+        expected="e053e685cd8a9d53ad18f755f9d6524317775b06250ab8705bac75221eaf750e"
+        # A LIVE contract, not the bytes of one commit: this pin must change only with an ISA review. It stays a working-tree
+        # check on purpose.
+        self.assertEqual(hashlib.sha256((ROOT/"engine/layers/moe_rows.h").read_bytes()).hexdigest(),expected,
+            "engine/layers/moe_rows.h changed. This pin guards the MoE device code. To accept the change: compare the ISA "
+            "against trunk (tools/isa_diff.py), record the result, add a 'Repinned on purpose by ...' "
+            "line above, then set expected to the new sha256.")
+
+
+if __name__=="__main__":unittest.main()

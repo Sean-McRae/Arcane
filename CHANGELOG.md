@@ -1,0 +1,1603 @@
+# Changelog
+
+Releases are numbered `v0.<train>.<fix>`. This file lists the newest release first.
+The same text is in the notes of each release on GitHub.
+
+## Unreleased
+
+### Arcane fork (2026-12-19)
+
+Arcane is the rebranded Apache-2.0 fork of the original Strix Halo engine (portions copyright 2026 jaedync; see
+[NOTICE](NOTICE)). This fork adds the production Qwen4 stack measured in [docs/PRODUCTION.md](docs/PRODUCTION.md) —
+BF16 MTP draft head with the `MtpSpans` fix, the "1207" MTP draft head, resume state for re-rendered tool calls,
+32 GiB / 192 GiB / 1200 GiB-day state retention, the bitwise-safe halo6 kernel pass, think-loop guard and scheduling
+improvements — plus the complete Arcane brand: logo, banner, animated banner, product site, screenshots and benchmark
+charts. All performance improvements are on by default and model agnostic across Qwen4 and Flash-Next: ARCANE_HALO_FUSE,
+ARCANE_HALO_LONG_MTP, ARCANE_HALO_PACKED_LEAD, ARCANE_HALO_MTP_LAST_MOE, ARCANE_DRAFT_REGROUP, ARCANE_PF_PLAN_POOL,
+ARCANE_COMPACT_STATE, ARCANE_PLE_HOST, ARCANE_PLE_FETCH, ARCANE_DRAFT_HEAD=q2, ARCANE_DRAFT_CHAIN=hc8,lead,
+ARCANE_PACKED_ROWS=16, ARCANE_EXACT_RESUME and ARCANE_TWIN; server --prefill-interleave defaults to 4 and the
+think-loop guard, continuation yield, session replay and tool-tail extension are on by default. It also fixes the
+Flash-Next `make engine` build for the fused combine+ablation kernel on non-Qwen4 geometry (`engine/layers/halo_fused.h`)
+and registers the four local halo headers in the layout map.
+
+Every release note and measured result is kept below.
+
+## v0.42.11 (2026-12-06)
+
+Release v0.42.11 raises the shared non-strict tool schema node and work budgets so large MCP and agent tool sets
+(92 to 128 tools under the 128 KiB byte cap) are accepted cleanly, keeps the `v0.42.10` `4,096`-node cap on schemas
+compiled into xgrammar (`response_format` `json_schema` and `strict: true` tools), makes schema-limit HTTP 400 errors
+name the exceeded limit, and fixes the fake-engine shebang in `tests/test_qwen4_batch_gate.py`. Engine device code is
+unchanged against v0.42.10 (`SAME ISA`).
+
+### Server schema limits and CI test fix
+
+- Raised `MAX_SCHEMA_NODES` from `4,096` to `16,384` and `MAX_SCHEMA_WORK` from `16,384` to `65,536` in
+  `server/schema_limits.py` (preserving the 4:1 work-to-node ratio; `server/README.md` updated) so `MAX_SCHEMA_BYTES`
+  (`128 KiB`) is the binding cap for normal non-strict multi-tool requests (`92` to `128` tools).
+- Added `MAX_GRAMMAR_SCHEMA_NODES = 4,096` (shared per request) and `MAX_GRAMMAR_SCHEMA_WORK = 16,384` (per grammar
+  schema) in `server/schema_limits.py` and enforced them in `server/structured.py` and `server/hy4_structured.py`
+  across every schema sent to the xgrammar compiler (`response_format` `json_schema` and active `strict: true` tools;
+  `/v1/responses` tools with omitted `strict` fall back to `strict: false` in `server/responses_strict.py` once the
+  `4,096`-node grammar budget fills), keeping worst-case grammar compilation unchanged from `v0.42.10`.
+  `MAX_SCHEMA_BYTES` (`128 KiB`), `MAX_SCHEMA_DEPTH` (`64`), `MAX_SCHEMA_REFERENCES` (`512`),
+  `MAX_REFERENCE_CHAIN` (`32`), all 15 limits in `server/grammar_limits.py`, and the isolated grammar helper process
+  are unchanged.
+- Added `SchemaLimitError` in `server/schema_limits.py` and surfaced it in `server/tool_requests.py`,
+  `server/structured.py`, and `server/tool_schema.py` so HTTP 400 responses name the exceeded limit constant and value
+  without echoing client schema text.
+- Measured CPU timings on x86-64 Linux (`server/tests/test_structured_guard.py`, `build/tests/constraint_text_check`
+  with xgrammar 0.2.9):
+  - Non-strict tool inspection (`MAX_SCHEMA_NODES = 16,384`, no grammar compile):
+    - 92 MCP tools (`42.0 KiB`, `4,324` nodes): `15.9 ms` Python validation.
+    - 128 MCP tools x 10 properties (`90.5 KiB`, `9,088` nodes): `13.0 ms` Python validation.
+    - Adversarial node-dense schemas filling `16,384` nodes inside `128 KiB` (`3,274` tiny keys or max nesting depth
+      plus `3,200` keys): `44.7` to `52.8 ms` Python inspection (`<= 53 ms`).
+  - Grammar-compiled path (`MAX_GRAMMAR_SCHEMA_NODES = 4,096`, unchanged from `v0.42.10`):
+    - Adversarial `4,094`-node (`817` required keys) and max-depth `4,071`-node (`790` required keys) schemas: `13.2`
+      to `15.2 ms` Python validation, cleanly refused by the isolated grammar helper (`constraint_limit`) in `1.73` to
+      `1.80 s`.
+- Fixed `tests/test_qwen4_batch_gate.py` to write `#!{sys.executable}` instead of `#!/usr/bin/env python3` for fake
+  engine and server test helpers so subprocesses run with the test venv interpreter (fixing the v0.42.10 CI failure).
+- GPU ISA against v0.42.10: both `arcane` (`850 -> 850`, `0` changed) and `arcane-qwen4` (`1022 -> 1022`, `0`
+  changed) are `SAME ISA` with zero `RPATH`/`RUNPATH` and zero private build paths.
+
+## v0.42.10 (2026-12-05)
+
+Release v0.42.10 adds EXL3 trellis-quantized `embed_tokens` decoding for Turboderp Qwen4-35B-A3B checkpoints (`3.17 bpw`
+and `2.17 bpw`), fixes BF16 `mtp.fc_hidden` sidecar dispatch in `MtpSpans`, speeds up Qwen4 concurrent decode and
+FP8+BF16 bulk prefill without changing output bits against v0.42.9, strips host build paths from release binaries with
+`-ffile-prefix-map`, and adds the fail-closed Qwen4 batch exactness gate (`tools/qwen4_batch_gate.py`).
+
+### Turboderp Qwen4 EXL3 checkpoints and draft-path fixes
+
+- Added load-time decode for EXL3 trellis-quantized `embed_tokens` (`engine/exl3/embed_trellis.h`,
+  `engine/model/flashnext/model.h`, `engine/model/flashnext/weight_validation.h`, `tests/embed_trellis_test.cpp`) when
+  `embed_tokens.weight` is absent and `embed_tokens.trellis` is present, with 64-bit `EmbedTrellisK` overflow guards
+  and a real-checkpoint 2-row golden fixture test.
+- Added K3, K4, and K7 EXL3 draft-head support (`engine/runtime/draft_quant.h`) and prompt lookup drafting with
+  `--dflash` in both greedy and sampled generation (`engine/runtime/dflash_lookup_greedy.h`,
+  `engine/runtime/sampling_generation.h`, `engine/cli/gen_cli.h`, `tests/dflash_lookup_prop_test.cpp`,
+  `tests/sampling_generation_test.cpp`).
+- Fixed `MtpSpans` (`engine/runtime/batch_spec_forward.h`) to dispatch the BF16 `mtp.fc_hidden` sidecar on EXL3
+  checkpoints.
+
+### Qwen4 concurrent decode and FP8+BF16 prefill speedups
+
+- Added wide EXL3 ring row kernels (`engine/exl3/ring_rows.h`, `engine/exl3/decode_gemv_ring_tu.hip`), kept square
+  BF16 linears on float-x 4-row Split-4 chunks for `R = 1..16` and DFlash2 fixed-`R = 8` `q_proj` and `o_proj` on
+  `Bf16SquareSplit4R8Kernel`, and added `64x128` WMMA BF16 prefill (`Bf16PrefillGemm128Kernel`) plus 256-thread FP8 MoE
+  prefill kernels (`Fp8MoePrefillPlanKernel`, `Fp8MoePrefillGateUpKernel`, `Fp8MoePrefillDownKernel`) in
+  `engine/layers/qwen4_kernels.h` and `engine/runtime/prefill_engine.inc`.
+- Measured on the v0.42.10 Qwen4 GPU gate suite (balanced profile, ratio only, 5 interleaved ABAB pairs,
+  `v0.42.10 / v0.42.9`):
+  - FP8+BF16 prefill speedup (final prompt logit vector bit-exact, `max_abs = 0.000e+00`, `KL = 0.000e+00` vs
+    v0.42.9 at `L = 512 / 2048 / 8192`): median `1.242x` (`1.236` to `1.279`), `1.449x` (`1.443` to `1.453`), and
+    `1.455x` (`1.448` to `1.458`).
+  - Concurrent decode (`--spec 7`, `B = 1 / 2 / 4`): FP8+BF16 `0.998x / 1.034x / 1.179x`; EXL3 `5.05 bpw`
+    `1.034x / 1.025x / 1.063x`; EXL3 `4.08 bpw` `1.002x / 1.011x / 1.005x`.
+- Exactness and quality verified on the GPU:
+  - `tests/qwen4_batch_rows_test.hip` (`R = 1..16`, including square `O = I = 2048`): 16 of 16 checks pass (`0` fail).
+  - Full-vocab BF16 gold KL (`18` sequences, `5,132` rows): EXL3 `4.08 bpw` (`KL 0.07071`, `91.08%` top-1), EXL3
+    `5.05 bpw` (`KL 0.04307`, `93.36%` top-1), and `FP8+BF16` (`KL 0.04459`, `93.47%` top-1) are unchanged against
+    v0.42.9 (`dKL = +0.000000`, `dTop1 = +0.000 pp`). Turboderp EXL3 `3.17 bpw` measured `KL 0.11429` (`88.37%` top-1)
+    and `2.17 bpw` measured `KL 0.27485` (`83.67%` top-1).
+  - `packed16` vs `--spec 0` (`11,103` positions): `11,103/11,103` bit-exact (`mean_kl = 0.000e+00`,
+    `max_abs = 0.000e+00`) on `FP8+BF16` (and FP8 span 13), Turboderp `3.17 bpw`, and Turboderp `2.17 bpw`.
+  - Batched server token gate (`32` prompts): `32/32` equal across `c1/c4/c8` (`--spec 0` and default) on `4.08`,
+    `5.05`, and `FP8`, and `32/32` across `c1/c4` on Turboderp `3.17` and `2.17`.
+  - Short-prompt and leftover-tail gate (`5, 6, 8, 12, 16` tokens, 2 prompts each, plus `4101` and `4108` tokens; 12
+    prompts total, default prefill and `--prefill 0`): `12/12` IDs and `12/12` step logits equal vs v0.42.9 on `FP8`,
+    `4.08`, and `5.05`, and vs the Turboderp baseline on `3.17` and `2.17`.
+  - DFlash2 traces: bitwise identical at every step on `4.08` (`118` steps vs v0.42.9), and on `3.17` and `2.17` (vs
+    the pre-release Turboderp baseline), with `--dflash --lookup 7` greedy identity verified on all 3 packs.
+
+### Build hygiene and Qwen4 batch gate
+
+- Added `-ffile-prefix-map` to `CMakeLists.txt` and `Makefile` to strip host build paths from compiled binaries, and
+  added `ARCANE_EMBED_RPATH` (`ON` by default, `OFF` for release links) to omit embedded `RUNPATH` entries
+  (`tests/test_release_prefix_map.py`).
+- Added fail-closed Qwen4 batch exactness gate runner `tools/qwen4_batch_gate.py` (`Q4BATCH PASS`,
+  `tests/test_qwen4_batch_gate.py`).
+- GPU ISA against v0.42.9: Flash-Next `arcane` is `SAME ISA` (`850 -> 850`, `0` changed); `arcane-qwen4` compiles
+  with `0` new scratch and `0` increased scratch.
+
+## v0.42.9 (2026-12-05)
+
+Release v0.42.9 fixes Qwen4-35B-A3B batch decode exactness on native FP8 and batched speculative verification at more
+than 8 packed rows on all Qwen4 packs. On EXL3 packs, single-request output is unchanged at the default verify span
+(8 of 8 test prompts in every mode, and 10 of 10 short prompts of 5 to 16 tokens); with `ARCANE_SPEC_SPAN=13`,
+EXL3 `4.08 bpw` matched span 8 on 1 of 32 requests (not bit-exact in v0.42.8 either; the remaining cause is under
+investigation; at span 13, 4 sessions still equal 1 session). On FP8, single-request `--spec 0` output with the default prefill is unchanged on the test
+prompts (8 of 8 bit-identical step logits and IDs against v0.42.8; 32 of 32 server requests). On FP8, every pass of
+2 to 16 rows now gives the one-row result, so output changes against v0.42.8 where such passes occur: default
+speculation (5 of 8 test prompts kept the same IDs; it now equals the `--spec 0` output), `--prefill 0` and
+`gen --chunk` (3 of 8 kept the same IDs, 0 of 8 step logits), short prompts of 5 to 16 tokens under default prefill
+(3 of 10 kept the same IDs; a long prompt with 5 to 8 tokens past a multiple of 4096 gets new logits, while a
+remainder of 12 tokens was unchanged), and session tail restore.
+
+### Qwen4-35B-A3B batch and speculative row invariance
+
+- Made `Fp8MoeDecodeDownKernel` (`engine/layers/qwen4_kernels.h`) use the same `WaveSumScaled` contraction order on both
+  the one-row and shared-expert paths (`Fp8Dot16Lut` + `WaveSumScaled`), keeping `Fp8MoeDecodeDownKernel<1>` identical
+  to v0.42.7 and v0.42.8 so one-row decode keeps its v0.42.8 bits.
+- Updated `Bf16OprojSplit2Chunked8Kernel` (`R = 5..8` GDN and QSA output projections in `engine/layers/qwen4_kernels.h`)
+  to keep one accumulator per K quarter and merge `(q0 + q1) + (q2 + q3)`, matching `Bf16OprojSplit4Kernel` (`R = 1..4`).
+- Added `LaunchHcQ8Rows` (`engine/layers/qwen4_kernels.h`, `engine/engine.hip`) to run 8-row int8 VALU hyper-connection
+  reads for all `R <= kPackedRows` (`16`), fixing packed speculative verification passes over 8 rows on FP8 and EXL3 packs.
+- Added the GPU kernel row-invariance test `tests/qwen4_batch_rows_test.hip` (`R = 1..16`): 14 of 14 checks pass on the
+  GPU with the v0.42.9 release binary (the v0.42.8 kernels fail 6).
+- Measured on the v0.42.9 `arcane-qwen4` release binary:
+  - Batched server (greedy, 32 prompts): 32 of 32 requests matched at 4 and 8 sessions against 1 session (`--spec 0` and
+    default speculation), and default speculation matched `--spec 0` at 1 session (32 of 32), on FP8, EXL3 `4.08 bpw`,
+    and EXL3 `5.05 bpw`.
+  - Batch CLI (`gen --batch-list`, `B = 1..8`): 39 of 39 streams exact across all 41 layer dumps against
+    `gen --chunk 8 --prefill 0` on FP8, EXL3 `5.05 bpw`, and EXL3 `4.08 bpw`.
+  - Additional measured checks: abliterated mode (`5.05 bpw` with the Heretic sidecar, `B = 1..8`: 39 of 39 streams
+    exact); sampled requests with a fixed seed and default speculation (FP8 and `4.08 bpw`, 32 prompts, `temperature 0.8`,
+    `top_p 0.95`: 4 sessions matched 1 session, 32 of 32); long-context batching (`5.05 bpw`, 4 streams with 16K
+    prompts against single runs: all 4 token-ID sequences equal).
+  - Known limit (`ARCANE_SPEC_SPAN=13`): FP8 span 13 matched span 8 on 32 of 32 requests; EXL3 `4.08 bpw` span 13
+    matched span 8 on 1 of 32 (4 sessions still matched 1 session; not bit-exact in v0.42.8 either, and the remaining
+    cause is under investigation).
+  - Speed (balanced profile, median ratio of 4 interleaved pairs, `v0.42.9 / v0.42.8`): batch decode `B = 1 / 4 / 8`:
+    `1.000 / 1.000 / 0.996`; server at 1 session: FP8 `0.995`, `4.08` `0.998`; server at 4 sessions with default
+    speculation: FP8 `0.972`, `4.08` `1.017`. The FP8 ratios compare different generated text at 1 and 4 sessions,
+    because FP8 default-speculation output changed in this release (0 of 8 speed prompts equal). The `4.08 bpw`
+    4-session ratio also compares different text, because v0.42.8 output at 4 sessions differed from single runs
+    (7 of 8 prompts).
+- GPU ISA against v0.42.8: Flash-Next `arcane` is `SAME ISA`; `arcane-qwen4` changes only
+  `Fp8MoeDecodeDownKernel<2,4,8>` and `Bf16OprojSplit2Chunked8Kernel<false,true>` (0 new scratch).
+- Updated `README.md`, `docs/QWEN4.md`, `docs/ARCHITECTURE.md`, and `server/README.md` with the v0.42.9 release-binary
+  measurements and known limits.
+
+## v0.42.8 (2026-12-05)
+
+Release v0.42.8 adds opt-in abliterated mode for Qwen4-35B-A3B (`FP8`, `EXL3 4.08 bpw`, and `EXL3 5.05 bpw`) with
+the `tools/qwen4_heretic_sidecar.py` converter, enables EXL3 K7 and K8 vision towers (fixing `--vision` on
+`ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`), and updates the ABAB default golden file for the pooled AB/BA
+standard error.
+
+### Qwen4-35B-A3B opt-in abliterated mode
+
+- Added extended runtime ablation (`arcane.ablate.2`, 27 output edits across layers 20 to 30: routed MoE, shared
+  MoE, and attention output projections) in both the modular release build (`engine/layers/ablation_ext_tu.hip`) and
+  the single-TU build (`engine/layers/ablation_ext_device.h`, `engine/layers/ablation.h`, `engine/engine.hip`,
+  `engine/runtime/prefill_engine.inc`). Off by default. With ablation off, the GPU instructions are unchanged: the 5 new
+  kernels run only when ablation is on, the 5 renamed default `Fp8MoeSharedDownCombineKernel` instances keep identical
+  instructions (their argument block grew by 8 bytes), and the Flash-Next `arcane` binary is `SAME ISA`.
+- Added `tools/qwen4_heretic_sidecar.py` (`fetch-base` and `convert` for `fp8`, `408`, and `505` packs with SHA-256
+  pins) and unit/C++ tests (`tests/qwen4_ablation_test.cpp`, `tests/qwen4_ablation_modular_test.cpp`,
+  `tests/test_ablation_modular_parity.py`, `tests/test_qwen4_heretic_sidecar.py`).
+- Documented Qwen4 abliterated setup, refusal counts, BF16 gold KL check, and release-build verification in
+  `docs/ABLITERATED.md`.
+
+### Vision, documentation, and test fixes
+
+- Relaxed `ValidateVision` (`engine/model/flashnext/weight_validation.h`) from EXL3 `K3..6` to `K3..8` so checkpoints
+  with EXL3 K7/K8 vision towers (such as `ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`) route to the existing
+  `PrefillGemmOutWideKernel` without changing `K3..6` paths (`tests/vision_tower_test.cpp`).
+- Scoped speculative and batch bit-exactness claims in `README.md`, `docs/ARCHITECTURE.md`, `docs/QWEN4.md`, and
+  related docs to Flash-Next today, documented the Qwen4 single-stream EXL3 measurement (32 of 32 requests at the
+  default verify span) alongside the FP8, batched speculation, and `ARCANE_SPEC_SPAN > 8` limits (fix in progress),
+  and noted that batch comparisons must match the prefill mode.
+- Updated the internal ABAB benchmark golden snapshot for the pooled AB/BA standard error (`df = n - 2`).
+
+## v0.42.7 (2026-12-04)
+
+Release v0.42.7 publishes the Qwen4-35B-A3B quality table measured against the BF16 gold reference (`Qwen/Qwen4-35B-A3B`)
+in `docs/QWEN4.md` and adds a cross-reference in `docs/QUALITY.md`.
+
+### Qwen4-35B-A3B quality against BF16
+
+- Added `Quality against BF16` in `docs/QWEN4.md`: teacher-forced full-vocabulary `KL(BF16 || X)` and top-1 agreement
+  across 18 sequences (5,132 scored rows across short, 4K, and 32K tiers) with 95% cluster-bootstrap confidence
+  intervals, the BF16 attention kernel-order noise floor (`0.0256` short, `0.0382` 4K, `0.0390` 32K), and MoE routing
+  flip analysis.
+- Replaced the two earlier FP8-reference quality entries in `docs/QWEN4.md` (which used FP8 rather than BF16 as the
+  reference: one prompt and 64 greedy tokens at `KL = 0.087` for `4.08 bpw`, and generated GSM8K text at
+  `mean KL 0.00573` plus HumanEval at `median KL 0.00017` for `5.05 bpw`) with pointers to the BF16 table:
+  - `EXL3 4.08 bpw`: mean KL `0.0707 [0.0592, 0.0823]`, top-1 `91.08% [89.90, 92.31]` vs BF16 (`0.0613 [0.0519, 0.0714]`,
+    `92.15%` top-1 vs Arcane FP8).
+  - `EXL3 5.05 bpw`: mean KL `0.0431 [0.0359, 0.0509]`, top-1 `93.36% [92.46, 94.29]` vs BF16.
+  - `Arcane FP8`: mean KL `0.0446 [0.0363, 0.0535]`, top-1 `93.47% [92.56, 94.41]` vs BF16.
+- Added a short Qwen4 cross-reference paragraph in `docs/QUALITY.md` noting that the Flash-Next table uses a 21-bucket
+  lower bound on 896 positions, so the two tables are not comparable number for number.
+
+## v0.42.6 (2026-12-04)
+
+Release v0.42.6 publishes the reproducible 4K-to-1M long-context benchmark charts and tables for Qwen4-35B-A3B
+(EXL3 `5.05 bpw` and official `FP8`) and Qwen3.8-Flash-Next (EXL3 `4.05 bpw` to 512K YaRN), adds the deterministic
+prompt generator `tools/bench_prompts.py`, and clarifies the `--min-thinking-tokens` Qwen4 sampling behavior in
+`server/README.md`.
+
+### Reproducible 4K-to-1M benchmarks and docs
+
+- Added `tools/bench_prompts.py` and `tests/test_bench_prompts.py` to generate deterministic, license-clean `prose`,
+  `code`, and mid-context `copy` benchmark prompts from 4K to 1M tokens.
+- Published log2 multi-series charts and full tables in `README.md`, `docs/QWEN4.md`, and `docs/BENCHMARKS.md`
+  (Radeon 8060S, 128 GB, ROCm 7.2.4, performance power profile, greedy `temperature 0`, `--spec 7 --lookup 7`),
+  separating whole-prompt average prefill (median of 3 workloads, 1 run each) from incremental depth-segment prefill
+  `(N1 - N0) / (T1 - T0)` derived from the runs at 2 tiers, and labeling decode speeds at each context depth with the
+  drafter named. The EXL3 `4.08 bpw` long-context sweep with the BF16 `mtp.fc_hidden` sidecar follows in a later
+  release.
+- Documented in `server/README.md` that a Qwen4 request whose thinking is skipped by `--min-thinking-tokens` takes
+  the non-thinking model-card sampling defaults for unset fields.
+
+## v0.42.5 (2026-12-04)
+
+Release v0.42.5 enables Qwen4-35B-A3B model-card sampling and thinking mode (effort `high`) by default on Qwen4
+checkpoints, adds `--presence-penalty`, adds multi-code-object comparison to `tools/isa_diff.py`, and strengthens
+the DFlash2 CPU regression tests.
+
+### Qwen4 sampling defaults and tooling
+
+- Enabled Qwen4-35B-A3B model-card sampling defaults and thinking mode (template effort `high`) on Qwen4 checkpoints
+  when request fields are omitted: thinking uses `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`,
+  `presence_penalty=0.0`; non-thinking uses `temperature=0.7`, `top_p=0.80`, `top_k=20`, `min_p=0.0`,
+  `presence_penalty=1.5`. Request fields override serve flags, serve flags override model-card defaults, scoring
+  requests stay greedy with no penalty, and Qwen3.8-Flash-Next keeps greedy decoding and thinking off by default.
+  A thinking request with `max_tokens` below `1280` runs without thinking (`--min-thinking-tokens`) and applies the
+  non-thinking sampling defaults to unset fields. For pure greedy output on Qwen4, send `temperature: 0` and
+  `presence_penalty: 0` in non-thinking mode (or start the server with `--temperature 0 --presence-penalty 0`);
+  sending `temperature: 0` alone keeps `presence_penalty: 1.5` in non-thinking mode, which is deterministic but not
+  pure greedy.
+- Added `--presence-penalty` to `python3 -m server` (`-2` through `2`, default `0`; `server/tests/test_qwen4_vendor_sampling.py`).
+- Added mutation-killing CPU tests for the DFlash2 negative-candidate skip and empty-draft commit guard
+  (`tests/qwen4_dflash2_test.cpp`).
+- Updated `tools/isa_diff.py` (`same` and default modes) to compare every `gfx1151` code object of modular
+  multi-object engine binaries (`tools/tests/test_isa_diff.py`).
+- Updated `docs/QWEN4.md` with the Qwen4 sampling defaults and greedy vs sampled speed note.
+
+## v0.42.4 (2026-12-04)
+
+Release v0.42.4 updates the changelog ordering tests (`tests/test_changelog_v0380.py` through
+`tests/test_changelog_v0400.py`) to accept `v0.42+` release headings and removes an obsolete comment from
+`tests/test_state_folder_check.py`.
+
+## v0.42.3 (2026-12-04)
+
+Release v0.42.3 aligns raw `python3 -m server` startup defaults with `./arcane start` (`--ctx 262144`,
+`--conversation-cache-mib 9700 --host-reserve-mib 11264` on the batched server, `--clamp-max-tokens` on by default,
+and `--default-max-tokens max`), fixes the DFlash2 walk kernel to stop on an all-NaN drafter row instead of proposing
+token `-1`, includes `build/engine/arcane-qwen4.d` in `Makefile`, regenerates `tools/devsplit_facts.tsv` on ROCm
+7.2.4, and updates `docs/QWEN4.md`.
+
+### Raw server defaults, DFlash2 guard, and build hygiene
+
+- Raised the default `--ctx` for `python3 -m server` from `32768` to `262144` (native RoPE without YaRN for both
+  Qwen4-35B-A3B and Qwen3.8-Flash-Next). The batched server keeps automatic memory-fit fallback on smaller-memory
+  hosts; `--serial` and `--dflash` have no memory fit and do not lower `--ctx` automatically (pass `--ctx` explicitly
+  when needed).
+- Enabled the batched conversation cache by default (`--conversation-cache-mib 9700 --host-reserve-mib 11264`;
+  `--serial` and `--dflash` keep `0`), enabled `--clamp-max-tokens` by default (`--no-clamp-max-tokens` turns it off),
+  and changed `--default-max-tokens` default from `128` to `max` (requests without `max_tokens` receive all remaining
+  context room; an explicit number still caps it), preventing HTTP 400 context rejections on clients that send large
+  `max_tokens`.
+- Fixed `DFlashSelectorWalkKernel` and its CPU reference (`engine/runtime/qwen4_dflash2.h`, `engine/cli/gen_cli.h`)
+  to stop on an all-NaN drafter row and cut proposals at the first negative ID instead of proposing `-1` and triggering
+  `std::exit(2)` in `serve`.
+- Added `build/engine/arcane-qwen4.d` to `Makefile` `-include` so header-only edits always rebuild
+  `build/engine/arcane-qwen4` (`tests/test_engine_depfiles.py`).
+- Regenerated `tools/devsplit_facts.tsv` on ROCm 7.2.4 (332 facts across 307 functions) so `make engine` passes
+  `SPLIT_CHECK=1`.
+- Backfilled changelog entries for v0.41.7 through v0.42.2 and updated `docs/QWEN4.md` for the new defaults.
+
+## v0.42.2 (2026-12-04)
+
+Release v0.42.2 fixes the CI `ccache` directory path (`CCACHE_DIR: ${{ runner.temp }}/ccache`) so C++ CPU test shards
+achieve 100% cache hits across GitHub Actions runs (`4m47s` warm full suite, `16.6` runner-minutes), sorts C++ shards
+longest-first, and replaces FIFO waiting with `wait -n` in `.ci/run_cpp_shard.sh`.
+
+## v0.42.1 (2026-12-04)
+
+Release v0.42.1 registers the two new `--dflash` serve refusal messages in `server/engine_messages.py`, restoring a
+green `server/tests/test_serve_regressions.py` suite on GitHub Actions.
+
+## v0.42.0 (2026-12-04)
+
+Release v0.42.0 adds full EXL3 8-bit (`K8`) and `MoeWidths{6,8}` support for `ProCreations/Qwen4-35B-A3B-EXL3-5.05bpw`
+and adds optional DFlash2 parallel block-diffusion speculative decoding (`RadixArk/Qwen4-35B-A3B-Dflash2`) in serial
+`gen` and `serve` modes with 128/128 bit-exact greedy and sampled parity.
+
+## v0.41.9 (2026-12-04)
+
+Release v0.41.9 speeds up GitHub Actions CPU CI from `24m09s` p50 (`31m51s` p95) to under 7 minutes cold (and `4m47s`
+warm in v0.42.2) via time-packed C++ and pytest shards, `Makefile` object-file splitting for `ccache`, cached Python
+virtual environments, job timeouts, workflow concurrency cancellation, and PR affected-test selection with fail-closed
+full-run triggers.
+
+## v0.41.8 (2026-12-04)
+
+Release v0.41.8 auto-prepends `.arcane/rocm-runtime/lib` in `server/backend.py` when a private ROCm runtime is
+installed, adds `tools/fetch_qwen4_mtp_bf16.py` to fetch only the 8.4 MB BF16 `mtp.fc_hidden.weight` tensor over HTTP
+Range requests, and updates `docs/QWEN4.md`.
+
+## v0.41.7 (2026-12-04)
+
+Release v0.41.7 adds automatic SHA-256 verified installation and update of prebuilt `arcane-qwen4` binaries in
+`install.sh`, `tools/arcane_cli/update.py`, and `tools/release_engine.py --qwen4-binary`, and wires `--dflash DIR`
+passthrough into `server/__main__.py`.
+
+## v0.41.6 (2026-12-04)
+
+Release v0.41.6 fixes the `devsplit` argument-facts drift that broke `make engine` and Docker builds,
+fixes the single-TU `make qwen4-engine` GPU page fault on Qwen4 EXL3 prefill, and builds `arcane-qwen4` in the
+Docker image.
+
+### Fixes and Docker support
+
+- Fixed the single-TU `make qwen4-engine` GPU page fault on the first Qwen4 EXL3 prefill: `PrefillMoeFxPlanKernel`
+  (`PrefillBlockScan512`), `PrefillMoePlanKernel`, and `MoeRowsUniqueKernel` now launch with `512` threads instead of
+  `kExperts` (`256` on Qwen4) in non-modular builds (`engine/runtime/prefill_engine.inc`, `engine/engine.hip`),
+  matching the modular launchers, with a regression test in `tests/test_qwen4_single_tu_launches.py`.
+- Tightened mixed BF16 `mtp.fc_hidden` and `mtp.fc_embedding` override detection in `engine/model/flashnext/model.h`
+  and `engine/model/flashnext/weight_validation.h` to require `dtype == "BF16"`.
+- Regenerated `tools/devsplit_facts.tsv` on ROCm 7.2.4 (`_ZN8arcane7prefill16QsaUnionTileMaskEi`,
+  `PrefillDownItems`, `PrefillGateUpItems`) and verified `make engine` passes `devsplit --check` cleanly (thanks to
+  Thilo-Alexander Ginkel for reporting an earlier change).
+- Updated `Dockerfile` and `docs/DOCKER.md` to build both the Flash-Next engine (`make engine`) and the modular Qwen4
+  engine (CMake/Ninja `arcane_qwen4`), with `tests/test_docker_qwen4.py` (thanks to Thilo-Alexander Ginkel).
+
+## v0.41.5 (2026-12-04)
+
+Release v0.41.5 raises Qwen4-35B-A3B EXL3 4.08bpw MTP throughput to 120.40 tok/s on coding and 139.72 to 149.02 tok/s
+on 4K prompts (with zero-LDS DPP Hadamard MoE kernels, default adaptive EXL3 q2 draft head, wave-pruned MoE routing,
+and mixed BF16 `mtp.fc_hidden` support) and fixes the `bench/static_layout` offline CPU test from v0.41.4.
+
+### Qwen4-35B-A3B EXL3 MTP & MoE optimizations
+
+- Added mixed BF16 `mtp.fc_hidden` and `mtp.fc_embedding` support in Qwen4 EXL3 checkpoints, plus automatic loading of
+  an optional `mtp_fc_hidden_bf16.safetensors` sidecar patch (keeping near-identity `mtp.fc_hidden` exact instead of
+  40.3% RMSE at EXL3 K5).
+- Replaced LDS Hadamard transforms with zero-LDS `Wht128Dpp` in EXL3 MoE input, mid, and combine kernels
+  (`engine/layers/moe_rows.h`).
+- Enabled the adaptive EXL3 `q2` draft head (`AppendBlocks`) by default on Qwen4 and added a bit-exact 2-stage
+  wave-pruned `MoeRouteKernel` (14 VGPRs, 0 scratch).
+- Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `ARCANE_PLE_HOST=1`, 128/128 bit-exact greedy parity vs serial,
+  zero register spills):
+  - `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` + 8.4 MB BF16 `mtp.fc_hidden`: `120.40 tok/s` on 128-token C++20 coding
+    (75.0% accept, 1.31 drafts/fwd, up from `74.52 tok/s`), `139.72 tok/s` on 4K MTP (`--mtp-prefix 256`, 87.8% accept),
+    and `149.02 tok/s` with `--mtp-prefix 0` (95.7% accept, `3,421 tok/s` 4K prefill).
+  - `Qwen/Qwen4-35B-A3B-FP8` coding MTP: `68.78 tok/s` (74.0% accept, zero regression).
+
+### Build and CI fixes
+
+- Scoped `StaticLayout::F32` `F32` dtype acceptance to GDN parameters (`A_log`, `dt_bias`, `norm.weight`) and required
+  `BF16` dtype for `mtp.fc_hidden` / `mtp.fc_embedding` weight overrides in `engine/exl3/static_layout.h`, fixing
+  `bench/static_layout` in offline CPU CI.
+- Parameterized `tests/ple_row_codec_test.cpp` by `arcane::kPleRowDim` (passes for both Flash-Next and Qwen4) and
+  repinned `engine/layers/moe_rows.h` SHA-256 in `tests/test_moe_shared_first.py`.
+
+## v0.41.4 (2026-12-04)
+
+Release v0.41.4 pushes Qwen4-35B-A3B-FP8 decode throughput close to the Radeon 8060S memory roofline (38.3 tok/s
+serial, 60.88 tok/s coding MTP, 87.19 tok/s 4K MTP) and adds live-verified Qwen4 EXL3 4.08bpw support (68.91 tok/s
+serial, 3,424 tok/s 4K prefill).
+
+### Qwen4-35B-A3B-FP8 roofline optimizations
+
+- Added a GPU-quantized low-bit BF16 draft head (`engine/runtime/qwen4_draft_quant.h`, `q2` default on Qwen4 BF16,
+  exact BF16 rescoring of top-8 blocks, adaptive append) and fused 4-stream MTP `fc_hidden` into one weight pass.
+- Optimized Qwen4 FP8 MoE decode, BF16 dense decode, HC INT8 VALU, and GDN verify kernels (`GdnVerifyMinRows` enabled
+  by default for Qwen4, `HcW2Launch` tile grouping tuned for Qwen4's 17 HC column tiles).
+- All Qwen4 kernels compile with zero scratch and zero register spills (`SCRATCH=0`, `VSPILL=0`, `SSPILL=0`).
+- Measured live on Radeon 8060S (128 GB, ROCm 7.2.4, `ARCANE_PLE_HOST=1`) with bit-exact greedy parity:
+  - Serial decode (`--spec 0`): `37.0` to `38.3 tok/s` (+59% over Day-0 v0.41.1).
+  - Coding/thinking MTP (`--spec 7`): `60.88 tok/s` (+72% over Day-0 v0.41.1).
+  - High-accept 4K MTP (`--spec 7`): `87.19 tok/s` (+89% over Day-0 v0.41.1, 91.7% accept; `99.34 tok/s` with
+    `--mtp-prefix 0`).
+
+### Qwen4-35B-A3B EXL3 4.08bpw support
+
+- Added 4-bit EXL3 PLE row decoding (`K4` in `ple_row_codec.h`, `load_plan.h`, `weight_validation.h`, and
+  `engine.hip`), optional `head_bias` handling, F32 `A_log`/`dt_bias` support in `StaticLayout::F32`, and Qwen4
+  `MoeSgModeShape(12)` `depth=4` so `kHidden/64` (32) and `kMoeInter/64` (8) divide `depth` cleanly.
+- Verified live on `heni86/Qwen4-35B-A3B-exl3-4.0bpw-hq` (Radeon 8060S, 128 GB): `68.91 tok/s` serial decode,
+  `3,424 tok/s` 4K prefill, 64/64 greedy tokens identical to FP8 (`KL = 0.087`).
+
+## v0.41.3 (2026-12-04)
+
+Release v0.41.3 fixes all seven offline CPU CI checks reported on v0.41.2 so the public test suite passes cleanly
+without changing Flash-Next or Qwen4 GPU behavior.
+
+### Build and CI fixes
+
+- Removed duplicated `suh_o` and `suh_out` scale lookups across `#ifdef QWEN4_MODEL_TARGET` branches in
+  `engine/layers/kernels/prefill_qsa_union.h`, `engine/layers/ops.h`, `engine/layers/persistent_ops.h`, and
+  `engine/layers/qsa_long.h` to satisfy `tests/test_format_seam.py`.
+- Folded Qwen4 plan setup and bulk MTP prefill into the existing loops in `engine/engine.hip` and
+  `engine/runtime/prefill_engine.inc` to satisfy `tests/test_layer_loops.py`.
+- Repinned `tests/test_moe_shared_first.py` for the `constexpr` geometry constants in `engine/layers/moe_rows.h`
+  (identical Flash-Next constants and MoE ISA).
+- Updated historical changelog ordering tests (`test_changelog_v0380.py` through `test_changelog_v0400.py`) to accept
+  third-digit `v0.41.x` patch releases above `v0.41.0`.
+
+## v0.41.2 (2026-12-04)
+
+Release v0.41.2 delivers major Qwen4-35B-A3B-FP8 decode throughput optimizations (+30% serial, +39% to +42% MTP on
+Radeon 8060S) and fixes two offline CPU CI checks from v0.41.1.
+
+### Qwen4-35B-A3B-FP8 throughput optimizations
+
+- Added a zero-copy native BF16 subset draft head (`Bf16DraftGemvKernel`) wired into Arcane's dynamic 64K draft
+  vocabulary (`66,560` tokens), cutting `mtp:draft_head` 4.4x (`10.76 ms` to `2.46 ms/fwd`).
+- Upgraded `Bf16GemvKernel` with LDS-staged `x` and a branch-free 4-deep `LoadNT` software prefetch ring (`SCRATCH=0`),
+  fused GDN (`qkv + z`), QSA (`q + k + v + idx`), and shared-expert (`gate + up + SwiGLU`) projections into single
+  launches (`gdn_proj` 230 GB/s, `qsa_proj` 235 GB/s, 94% to 96% of the 245 GB/s DRAM ceiling), and added
+  `Bf16OprojSplit2Kernel` (2 waves per row, deterministic union-LDS merge) for `gdn_oproj` and `qsa_oproj`.
+- Optimized `Fp8MoeDecodeGateUpKernel` and `Fp8MoeDecodeDownKernel` with a 1 KB LDS E4M3FN lookup table, LDS-staged
+  activations, 2-deep weight prefetch, and 2 output rows per wave in Down.
+- All Qwen4 kernels compile with `SCRATCH=0`, `VSPILL=0`, and `SSPILL=0` on ROCm 7.2.4.
+- Measured live on Radeon 8060S (128 GB, `ARCANE_PLE_HOST=1`) vs v0.41.1:
+  - Serial decode (`--spec 0`): `24.03` to `31.22 tok/s` (+29.9%, `31.85 ms/fwd`).
+  - Coding/thinking MTP (`--spec 7`): `35.31` to `49.06 tok/s` (+38.9%, `44.92 ms/fwd`).
+  - High-accept 4K MTP (`--spec 7`): `46.06` to `65.47 tok/s` (+42.1%, `1,364 tok/s` 4K prefill).
+
+### Build and CI fixes
+
+- Added missing `#include "../model/flashnext/geometry.h"` in `engine/runtime/batch_admission.h` for `kNativeCtx` in
+  standalone CPU builds (`tests/batch_admission_test.cpp`).
+- Registered `engine/layers/qwen4_math.h` and `engine/layers/qwen4_kernels.h` in `tools/layout_map.tsv`.
+
+## v0.41.1 (2026-12-04)
+
+Release v0.41.1 adds Day-0 support for Qwen/Qwen4-35B-A3B-FP8 on AMD Strix Halo (gfx1151), built on top of all
+v0.41.0 engine, server, and installer changes.
+
+### Qwen4-35B-A3B-FP8 engine
+
+- Added the `arcane-qwen4` engine target (`make qwen4-engine` or `cmake -DQWEN4_MODEL_TARGET=ON`), compiled for
+  Qwen4-35B-A3B geometry (40 layers, hidden 2048, 256 routed experts top-8, 32 GDN heads, 16 QSA heads, 1M native
+  context, layer-2 PLE, and MTP).
+- Implemented native gfx1151 kernels for BF16 dense decode GEMV, BF16 WMMA prefill GEMM, FP8 E4M3FN 128x128
+  block-scaled routed MoE (decode and BF16-WMMA prefill), and FP8/BF16 PLE n-gram gather (GPU-resident and host-mapped
+  `ARCANE_PLE_HOST=1`). All 33 Qwen4 kernels compile with zero scratch and zero register spills on ROCm 7.2.4.
+- Verified live on Radeon 8060S (128 GB): 39.17 GB GPU payload plus 20.48 GB host-mapped FP8 PLE loads in 2.0 s warm
+  (6.3 s cold), with bit-exact parity between serial decode (`--spec 0`) and MTP speculation (`--spec 7`), and 31/32
+  bit-exact token parity between 4K WMMA prefill and decode GEMV.
+- Day-0 unoptimized rates on Radeon 8060S: 24.6 to 27.6 tok/s serial decode, 35.3 to 46.1 tok/s MTP (`--spec 7`), and
+  1,368 tok/s 4K bulk prefill. Kernel throughput optimizations follow in v0.41.2.
+
+### Qwen4 tokenizer, chat encoding, and server
+
+- Added `server/qwen4_format.py` implementing Qwen4 control-token-aware chat encoding, reasoning effort controls
+  (`off`, `low`, `medium`, `high`, `xhigh`), and Qwen4 XML tool-call parsing (including streaming).
+- `python3 -m server` auto-detects Qwen4 checkpoints from `config.json`, selects `build/engine/arcane-qwen4`, sets the
+  default model ID to `qwen4-35b-a3b`, and enables 1M native context.
+
+## v0.41.0 (2026-12-04)
+
+Release v0.41.0 folds the state folder refusal for YaRN contexts, streamlines Linux onboarding across
+major distributions, adds engine speedups for long conversations and sparse attention, fixes constrained sampling,
+and refreshes all README benchmark numbers.
+
+### Setup and install
+
+- Setup and `./arcane doctor` refuse `--state-dir` with a context above 262,144 tokens a session (YaRN), and tell
+  you why. install.sh gives the same refusal before it downloads anything. Before, setup ignored the
+  folder with no message. Thanks to @ilikenwf for the report.
+- When a YaRN context turns off a saved or default state folder, setup, `./arcane status`, `./arcane doctor` and
+  the stop messages give the reason. Setup now saves `--no-state-dir` as your choice, also with a YaRN context: the
+  cache stays in memory until you give `--state-dir DIR`.
+- install.sh wraps its body in one `{ ... }` group so a cut download runs nothing at any length. It also reads
+  `--state-disk-gib 08` as 8, warns on 20-digit `--state-disk-gib`, and stops with the allowed range for 20-digit
+  `--streams` and `--state-write-gib-day` without a raw `integer expected` line. After `--no-state-dir`, setup offers
+  `none` as its default.
+- `./arcane setup` and `./arcane doctor` detect Arch, Ubuntu, Debian, Fedora, and Bazzite hosts, steer users to
+  the pinned private ROCm runtime by default, and print distro-specific fixes up front for `render`/`video` groups,
+  `vm.max_map_count`, memory settings (`kho=off`, `rpm-ostree kargs`), Python 3.12 (`uv`), and missing binaries.
+- Added `docs/WHY_ARCANE.md`, a plain-English guide to what Arcane is built for and when another engine fits
+  better, linked from the README.
+
+### Engine and build
+
+- A follow-up turn of a long conversation resumes from a saved point nearer to its end. In one test at 130K tokens,
+  the first token of a follow-up came after 1.6 s in place of 3.3 s, and of a second, different follow-up to the
+  same prompt after 1.6 s in place of 70 s. This applies with the default settings of `./arcane start`. The output
+  bytes do not change.
+- When 4 sessions send prompts with the same long start, a session copies the saved start of another session in
+  place of a new prefill. In one test (4 prompts with the same 32K start and different 2K ends), the last first token
+  came after 21.8 s in place of 71.0 s. This applies with the default settings of `./arcane start`. The output
+  bytes do not change.
+- Sparse attention above 262,144 tokens now uses a tiled GPU path, and batched decode residual projection uses a
+  single-read GPU path. The output bytes do not change.
+- Constrained sampling now applies logit masks before `top_p` and `min_p` truncation and handles `NaN` and `+Inf`
+  logits safely without corrupting the draw.
+- Added opt-in BF16 recurrent state storage (`ARCANE_GDN_STATE_BF16=1`), runtime addon hooks for looped passes
+  (`T=2..8`) and per-request ablation, and a 36-unit CMake/Ninja build alongside the default Make build.
+
+### README
+
+- Correction to the v0.40.0 notes: only the 2 charts by context length have a warm-up run before their 32K point. The
+  chart by release still takes its 32K point from a cold run. The notes also said that the cold v0.39.0 point was low.
+  One check gave 65.2 tok/s on a cold first run and 68.3 tok/s computed for a warm run (4.05 pack, decode at 32K),
+  but the v0.40.0 runs do not show this effect clearly.
+- The speed table, the charts by context length, the chart by release, and the long-context table in the README give
+  the measured numbers of this release.
+
+## v0.40.0 (2026-11-28)
+
+Release v0.40.0 makes bulk prefill faster: its MoE kernels decode the weights in a new instruction order. The output
+bytes do not change. The README gives the new numbers, and the 32K point of its charts now comes after a warm-up run.
+
+### Engine and build
+
+- The MoE kernels of bulk prefill decode the weights of each tile in a new instruction order, so the GPU waits less
+  between the steps of the decode. Bulk prefill is faster. The output bytes do not change. Decode speed does not change.
+
+### README
+
+- The speed table and the charts in the README give the measured numbers of this release.
+- The 32K point of each chart now comes after one warm-up run that does not count. The 32K point of v0.39.0 was the
+  cold first run of its session, so it was low.
+
+## v0.39.0 (2026-11-26)
+
+Release v0.39.0 changes one default of bulk prefill: the HC mix uses only the fp16 high half of t. Several kernels no
+longer spill registers. Free CMA memory no longer counts as free host memory, and the disk limit of the
+states covers the whole state folder. It also fixes the stop of an engine with a state folder that runs without the
+server, and the temp file that a failed write of the state list left.
+
+### Engine and build
+
+- The HC mix of bulk prefill and of the WMMA HC read uses only the fp16 high half of t by default. The tokens can
+  differ; KL to BF16 moves by +0.00018. `ARCANE_HC_MIX_HI=0` (the rollback) or `ARCANE_EXACT=1` gives both halves.
+- The dense GEMV kernel, two MoE stage kernels and five draft GEMV kernels no longer spill registers with ROCm 7.2.4
+  and ROCm 10.1. The HC dot and QSA score kernels no longer spill with ROCm 10.1. Their output bytes do not change.
+- The speed table and the charts in the README give the measured numbers of this release.
+
+### Host memory
+
+- Free CMA memory no longer counts as free host memory. GPU memory and the conversation cache cannot use
+  it. The engine now subtracts `CmaFree` from `MemAvailable` in every memory check, so on such a host the start fits a
+  smaller layout and keeps real free memory for a long prompt. On a host without CMA memory, nothing changes.
+- `./arcane doctor`, `./arcane setup` and `./arcane start` warn (`memory-cma`) when more than 1 GiB of free memory
+  is CMA memory. On Ubuntu 26.04 (kernel 7.0), Kexec HandOver keeps 7 to 13 GiB as CMA memory. The fix is `kho=off`
+  on the kernel command line. The engine log shows `CmaFree` beside its memory lines when it is not 0.
+
+### OpenAI API
+
+- Each choice now has `stop_reason`, as in other engines: the client `stop` string that ended the reply, else `null`
+  (an end-of-turn token or `max_tokens`). A stream gives it on the chunk with `finish_reason`. `token_ids` still keep
+  the IDs of the stop string. Before, a client that rebuilt the text from them cut only the last ID: a CRUXEval run
+  counted 320 of 500 good replies as deleted text.
+
+### Stop and the state folder
+
+- An engine with a state folder that runs without the server, with its input still open, now stops 8 s after Ctrl-C or
+  SIGTERM: it saves its states and exits 0. Before, it waited 90 s, then exited with code 143 and saved nothing.
+- A failed write of the state list file (for example on a full disk) no longer leaves a `lost.ledger.tmp` file. The
+  file, its rename and the sync go through the folder that the engine checked, not through its path again.
+- `--state-disk-gib` now limits all the states in the state folder. Over the limit, the engine first removes the folders
+  of older builds or settings that no running engine uses, oldest first, then its own oldest states. `./arcane doctor`
+  shows the bytes of the older folders. Before, only the states of the running engine counted, and old folders could
+  fill the disk.
+
+## v0.38.1 (2026-11-23)
+
+Release v0.38.1 turns on twin prompts and exact resume in the release settings: when several sessions send one new
+prompt, the last session gets its first token much sooner. The conversation cache keeps a shared system prompt longer,
+and a new option sets the start-time memory reserve. It also fixes tool calls that the model writes in its reasoning,
+the cache of think-capped turns, HTTP 503 replies after cancelled requests, image requests in a container with a small
+`/dev/shm`, the stop with a state folder and the state folder checks.
+
+### Sessions and the conversation cache
+
+- The release settings now set `ARCANE_EXACT_RESUME=1` and `ARCANE_TWIN=1`: `./arcane start`, the user service,
+  `serve.sh` and the run line of docs/DOCKER.md. When several sessions send the same new prompt, one session prefills
+  it and the others copy its state. Each session gets the tokens of the prompt alone.
+- 4 sessions on one new 32K prompt: the last first token went from 79.5 s to 17.4 s; at 100K from 228.9 s to 54.9 s
+  (v0.38.0 engine, 4.05 pack, with and without the two settings, 4 pairs). `ARCANE_TWIN=0` turns the copy off.
+- With exact resume, a chat turn with a think cap (`thinking_budget`, or the room that the server keeps for the
+  answer) keeps a cache point at or below the end of the client's history. The same prompt again and the next turn
+  resume from it. Before, they prefilled the whole conversation again.
+- A request with `"cache_control": "bypass"` takes an empty slot first. It no longer takes the slot that holds the
+  state of the session.
+- A request that the client cancels while it waits for a slot now gives back its place in the request queue at once.
+  Before, while the first waiting turn read its state from the disk (up to 180 s), new requests got HTTP 503.
+- When most sessions share one system prompt, the conversation cache now keeps that prompt longer than its other
+  states. Under load, a short session that loses its own state resumes from the prompt and no longer needs a full
+  prefill. Sessions with other system prompts keep their states too.
+
+### Tool calls
+
+- The model sometimes writes complete tool calls in its reasoning and then ends its turn there, or right after
+  `</think>` with an answer of only white space. The reply now makes those calls: finish `tool_calls`, and the call
+  text stays in `reasoning_content`. A call that the model only quotes before `</think>` stays reasoning text.
+- `usage.completion_tokens_details.tool_call_from_reasoning` gives the number of those calls. The rule uses the
+  request's tool policy, and `--end-of-turn-guard off` turns it off (server/README.md).
+- An end-of-turn token directly after a token that the end-of-turn guard kept now ends the reply. Before, the model
+  got up to 16 kept tokens and engine jobs before the same end.
+- Only the end-of-thinking token ends the reasoning. A `</think>` that the model writes as plain text, for example in
+  a quote, stays in `reasoning_content`. The think cap still closes the reasoning at its limit.
+- Text that names `<tool_call>` before a real call no longer loses that call, in the answer and in the reasoning, also
+  with strict tools and on `/v1/responses`.
+
+### Images
+
+- An image request whose pixels do not fit in `/dev/shm` (a container gets 64 MB by default) uses the temp folder.
+  Before, it failed with an HTTP 500. The server prints one line when this occurs. When both folders are full, the
+  request gets an HTTP 503. The engine reads the same bytes, so the tokens do not change.
+
+### Engine
+
+- With the 16-bit n-gram table (`--ngram16 yes`), the prefill no longer waits for the host between the pieces of a
+  launch. That stage now holds a whole launch: 160 MiB of pinned host memory (was 20 MiB).
+- The prefill stores the HC dots of a block in one run, and the host thread sleeps while it waits for a prefill
+  launch, so it no longer keeps a CPU core busy. The speed table in the README gives the measured numbers.
+- `--admission-reserve-mib N` (1,024 to 1,048,576) sets the start-time reserve (default 9,216 MiB, no change). A machine
+  that runs only the engine can start a larger layout, but a low value leaves less memory for the OS and the GPU. Cache
+  saves keep their own `--host-reserve-mib` (8,192 MiB by default): lower it too to fill a larger conversation cache.
+  The engine prints the reserve at each batched start (thanks @enncoded).
+- The README row "Same 32K prompt again: first token" has a new method: a 0.25 s wait after the cold prompt, then the
+  median of 6 re-sends 1 s apart (tools/repro/README.md). It reads about 0.009 s, not 0.017 s. The method changed, not
+  the engine.
+
+### Stop and the state folder
+
+- With a state folder, Ctrl-C in the server's terminal no longer ends the engine before it saves the conversation
+  states. The engine treats SIGINT like SIGTERM: it saves, then exits. It saves for 60 s at most (was 75 s), so a long
+  command that runs at the stop no longer pushes the save past the server's 85 s limit.
+- The state list file is synced to the disk before its rename, and its folder after the rename.
+- The engine and setup make the state folder one name at a time and never follow a link. Before, in a shared folder
+  such as `/tmp`, another user could put a link in the path after the check, and the mode change then went to another
+  of your folders. Now a link at any depth stops the start with the name of the link.
+- A folder of another user never gets a mode change from the engine or setup.
+
+## v0.38.0 (2026-11-19)
+
+Release v0.38.0 adds the OpenAI Responses API, the Anthropic Messages API and structured output with a grammar. The
+engine has new kernels: the HC weights are int8 by default, and the two kernels that made a ROCm 10.1 build slow no
+longer spill registers. Setup gets new options, and start, stop and the memory checks are safer.
+
+### New APIs
+
+- `POST /v1/responses` takes an OpenAI Responses body on the chat path: the same prompt as the equal chat request. A
+  function tool without `strict` is the one exception for the grammar (see "Structured output"). The server keeps no
+  state: send the whole conversation in `input`. See docs/OPENAI_CLIENTS.md.
+- `POST /v1/messages` takes an Anthropic Messages body on the chat path, with `thinking`, `text` and `tool_use` blocks,
+  the Anthropic stream events and the Anthropic error shape. Generation no longer needs a Chat Completions client.
+- A malformed field on `/v1/responses` or `/v1/messages` is an HTTP 400 in the error shape of that API. The error names
+  the place and the supported values. It never repeats the value that the client sent.
+- Chat and completion replies have a `timings` object with the OpenAI-compatible field names (in a stream, the last chunk).
+  Benchmark tools read the prompt and decode speeds from it.
+
+### Structured output
+
+- Chat Completions accepts `response_format` `text`, `json_object` and `json_schema`. A grammar holds the answer to
+  the schema while the model writes it. A tool with `strict: true` gets a grammar for its arguments.
+- With `tool_choice` `required` or a named function, the grammar makes the model write a call.
+- Responses `text.format` and Anthropic `output_config.format` map to `response_format`: the same grammar, schema
+  checks and limits. An error names the field of that API, for example `text.format`.
+- An Anthropic tool with `strict: true` gets the strict call grammar on `/v1/messages` and
+  `/v1/messages/count_tokens`. The prompt never holds the `strict` flag.
+- On `/v1/responses`, a function tool without `strict` (or with `null`) gets the strict call grammar when the strict
+  checks accept its schema, as in the OpenAI Responses API. Else it gets no grammar, and the reply's `tools` show
+  `strict: false`. Chat Completions do not change. The prompt never holds a `strict` flag that the server set.
+- One keyword allow-list covers schemas and strict tools. A keyword that the grammar cannot enforce is an HTTP 400
+  `constraint_keyword` with the keyword and its JSON pointer. A schema that no value can match is
+  `constraint_impossible`.
+- The server refuses a schema or a pattern above the grammar limits (size, depth, repeat bounds up to 128,
+  alternatives, formats) with an HTTP 400 that names the limit.
+- The grammar compiles in a helper process with a 5 s deadline and memory limits. A crash or a timeout fails only that
+  request. A busy compiler gives HTTP 503 (`constraint_busy`).
+- A grammar with no legal next token ends only that request with HTTP 503 (a stream gets an error event). The other
+  sessions go on, and the session state stays good.
+- An engine without structured output returns HTTP 400 for a JSON format. A strict tool then runs with no grammar.
+- The grammars of structured output for the string formats `date`, `time`, `date-time`, `ipv4`, `ipv6`, `hostname`,
+  `relative-json-pointer` and `uri-template` take only valid values. Before, the model could write `2027-02-30`,
+  the second `60` or `010.0.4.17`, and the reply failed its own schema. Replies to schemas with these formats can
+  have other tokens.
+- In structured output, a `pattern` grammar takes only the ASCII strings that the pattern matches. Outside ASCII,
+  `\D`, `\W` and `\S` take characters that Python's `re` refuses (docs/OPENAI_CLIENTS.md).
+- Before, the engine took more for some patterns: `^[A-Z]{2}(-[0-9]+)?$` took `AB1`, `(ab+|c){1,}` took `ccb`, and
+  `a{1,2}|a` took `aaa`. The cause is three faults in the regex automaton of xgrammar 0.2.9. The server now gives the
+  engine an equal form of each pattern. Only replies that the old grammar let go wrong can change.
+- A `pattern` part that the engine cannot read as written now returns HTTP 400 `constraint_keyword`: a lookahead or
+  lookbehind, an atomic group, a group flag other than a leading `(?i)`, a quantifier after a quantifier (for example
+  `a++`), a `{` that is not a repetition, and an anchor `^` or `$` that is not at an end of the pattern.
+- Before, the engine ignored a lookahead or an inner anchor, so the grammar took strings that the pattern refuses. An
+  anchor `^` or `$` inside a group is served when no group around it has a quantifier, and only anchors of its kind
+  come before `^` or after `$`, for example `(^\d{5}$)|(^\d{5}-\d{4}$)`.
+- The grammars of `enum`, `const`, `anyOf` and string lengths still go through the state merge of xgrammar 0.2.9 that
+  made some patterns looser. A test of 6,300 random schemas and 2,919,383 values found no value that the schema refuses.
+
+### Tool calls and request fields
+
+- The tool call parser also reads the Anthropic form `<invoke name="...">` with `<parameter name="...">` tags
+  (thanks @dineshr93). It gets the same checks as a `<tool_call>`. Prose that names the tag stays content.
+- `<invoke>` text inside a `<tool_call>` argument stays argument text. A strict argument can hold `</tool_call>`
+  and `</parameter>`: the server reads a strict call by its structure.
+- Lenient request fields are on by default: the server accepts requests with the extra fields of other servers. It
+  ignores an allow-list of fields that cannot change the tokens, for example `user` and `cache_prompt`.
+- In the lenient mode, a sampling field of another server is accepted only at its neutral value. Every other unknown
+  field, for example `guided_regex` or `allowed_token_ids`, is an HTTP 400 that names it.
+- `--lenient-fields off` (a server flag) or `ARCANE_LENIENT_FIELDS=0` gives the strict mode: every unknown field is an
+  HTTP 400, as in v0.37.3. The launcher has no option for the mode. Without the user service, use
+  `ARCANE_LENIENT_FIELDS=0 ./arcane start`.
+- The user service does not get your shell environment: add `Environment=ARCANE_LENIENT_FIELDS=0` under `[Service]`
+  with `systemctl --user edit arcane-server.service`, then run `./arcane service restart`.
+- `presence_penalty` and `frequency_penalty` (from `-2` to `2`) and `repetition_penalty` (from `0.01` to `2`) now
+  change the tokens. v0.37.3 refused a value that was not neutral with HTTP 400. A value outside the range is an HTTP
+  400 that names the field. `repetition_penalty` counts the prompt and the reply, with no window (server/README.md).
+- In the lenient mode, `repeat_last_n` must be null when a penalty is not neutral, because the penalties have no
+  window. Another value is an HTTP 400 that names the field.
+- With session replay, after a turn with tool calls, the server prefills the reply while the client runs its tools.
+  The next request that sends the reply back then resumes at or near the end of the reply (`--extend-tool-tails`,
+  default 1 with session replay).
+- A request that comes while that prefill runs waits for it, at most 120 s, and a stream gets no byte during the wait.
+  A proxy with a shorter idle timeout can close the connection. `--extend-tool-tails 0` turns off the prefill and the
+  wait.
+
+### Engine and build
+
+- The decode path reads the HC weights (`fn`, `up`) as int8 with fp16 group scales by default. A decode token reads
+  about 11% fewer bytes. The tokens can differ from v0.37.3. `ARCANE_HC_WMMA=1` or `ARCANE_EXACT=1` selects fp16.
+- The fat gate/up kernel and the GDN scan gate kernel no longer spill registers with the ROCm 10.1 compiler
+  (thanks @TheBeaninator). Their output bytes do not change.
+- `make`, `./arcane setup` and `./arcane update` no longer stop for a ROCm 10 compiler. `ALLOW_ROCM10=1` and
+  `--allow-rocm10` are still accepted and have no effect. With that compiler, `make` builds with plain `hipcc`.
+- The prefill kernels use DPP moves for more Hadamard transforms, and the MoE tile kernels decode their weights in
+  fewer steps. The speed table in the README gives the measured numbers of this release.
+- When host memory is low, the conversation cache keeps the resume point that a new snapshot replaces until the new
+  one is saved. A refused save no longer loses the saved prefix of the session (thanks @mikenavi).
+- With the disk tier (`--state-dir`), a turn waits for the read of its saved state up to the time of a cold prefill of
+  those tokens, and the read can make room in host memory. Fewer long turns compute again from the start.
+- A build from a commit that is not a release names its commit and the release that it is based on.
+- The engine `build-info` also records the settings of the structured-output library in the engine: `CXX`, the path
+  and version of that compiler, `XGR_DEFINES` and `XGR_INCLUDES`. `make release-engine` refuses other values than the
+  defaults. A build with another compiler, compiler version or library setting compiles the library again.
+
+### Setup and install
+
+- `./arcane setup --ngram16 yes` builds the 16-bit n-gram table after a disk check (docs/NGRAM16.md). Start and the
+  service then use it.
+- `./arcane setup --abliterated yes` also serves the abliterated mode (docs/ABLITERATED.md). Setup checks the sha256
+  of the sidecar and keeps its LICENSE. The stock model stays the default of every request.
+- `--state-write-gib-day N` sets the SSD wear guard: the GiB that the conversation cache may write in one day (default
+  300; 0: read only). `./arcane status` shows the writes of today against that limit.
+- Setup and doctor measure the disk of the state folder one time (a 2 GiB write and read) and warn about a slow disk.
+  `--no-disk-check` skips the measure.
+- Setup stops before the pack download when a machine check fails. `--download-anyway` downloads the pack anyway,
+  for example before the restart for the kernel parameters.
+- The installer checks the machine (read only) in its dry run and in its first step. It checks the setup options
+  before any download.
+- The installer run from a clone uses that clone. A clone that is not at the tag builds the engine from its source.
+- The setup build line names the compile jobs, the measured build time and the memory rule.
+- The installer checks the sha256 of SHA256SUMS against the pin in install.sh. A wrong pin stops the install. An empty
+  pin gives a warning.
+- `./arcane setup --pack 4.18` installs the 4.18 pack (`4.18bpw_h6_ng8`, a 122 GB download, a 125 GB disk check). It
+  has the quality of the 4.05 pack and needs a 128 GB machine. The pack question of setup offers it.
+- Setup fits its defaults to the machine memory. A 96 GB machine (88 GiB to 120 GiB) gets the 3.05 pack, 2 sessions of
+  262,144 tokens, a 4,096 MiB conversation cache and GPU memory kernel parameters for its size. Doctor and the
+  installer fail a machine below 88 GiB, with the reason.
+- The public tree no longer has six tools in `tools/`: `ab_order.py`, `hc8_speed.py`, `ids_compare.py`,
+  `lease_holder_check.py`, `ple_abab.py` and `tail_cost.py`, and `abab.sh` and `abab_report.py` in `training/mtp_tune/`.
+  They did not work: they needed a library that is not in the public tree.
+
+### Start, stop and memory
+
+- The `arcane_turn` log line has `prefix_*` fields: keyed hashes of the reasoning line, the tools block and each tool
+  definition, and the token ends of the tools and system blocks. They show why two new sessions share only a short
+  prefix. The line never holds the text, and the cache of recent heads keeps only hashes and
+  counts.
+- The memory checks stop a start again, as before v0.37.3: a machine below 88 GiB, the 4.05 or 4.18 pack below 120 GiB,
+  and GPU memory that another program holds. A new check warns when the available host memory is below the host
+  reserve. Each memory message names the memory holders of your user and suggests a smaller pack, smaller caches or
+  fewer sessions.
+- When the requested layout does not fit the free memory at start, the engine starts a smaller one: a smaller
+  conversation cache, then fewer sessions, then a shorter `--ctx`. The server prints one line with the cause and the
+  memory holders. A YaRN `--ctx` stays above 262,144. `--fit off` keeps the refusal (exit 4).
+- `GET /health` gives the real session count and `--ctx`: `{"status":"ok","sessions":N,"context":C}`.
+- When the engine stops, the server log line names the engine exit code, or the signal of a killed engine (SIGKILL: see
+  the kernel log for an out-of-memory kill). `./arcane status` and `./arcane start` show that cause from
+  `.arcane/server.log`.
+- After the first SIGTERM or SIGINT, the server ignores more stop signals until its engine has saved and exited.
+  `./arcane stop` waits for the engine process too, so a start right after a stop finds the memory free.
+- The stop messages tell you when an enabled user service starts again: at boot with linger, else at the next login.
+  The new command `./arcane service disable` stops the service and keeps it off. The unit file stays.
+- docs/DOCKER.md names the container (`--name arcane`) and gives the stop rules: `docker stop -t 130 arcane`, and
+  `docker ps` for a container that still runs. The image sets `ARCANE_PLE_HOST=1`, as the documented run line does.
+- `./arcane stop` names the server on the configured port and its PID. A server of another install does not fail a
+  stop, an update or an uninstall.
+- The server no longer stops with a pipe error when the engine exits first.
+- The JSON output of the launcher keeps its indented layout.
+- The state folder (`--state-dir`) can be outside the home folder, for example on a second disk. The engine, setup,
+  doctor and uninstall use one rule: a folder that only you or root can change
+  ([conversation cache](docs/CONVERSATION_CACHE.md)).
+- The engine now also refuses some rare state folders inside the home folder: a parent folder that other users can
+  write (with no sticky bit), a parent folder of another user or of a group other than your main group, a link as the
+  last name, a state folder with the sticky bit, and an identity folder that is a link or belongs to another user.
+
+### Known limits
+
+- A source build with the ROCm 10.1 compiler is about 1.5% slower at a 32K prefill than a build with the 7.2.4
+  compiler (two measurements). In v0.37.1 to v0.37.3 it was about 42% slower.
+- With the disk tier (`--state-dir`) on a slow disk, a state write can wait longer than the 8 s bound of a slot handover.
+  The server then drops that state, and the next turn of that session computes again from the longest saved prefix.
+
+## v0.37.3 (2026-11-17)
+
+Release v0.37.3 makes setup, start, stop and update safer, and a private LAN address can now start without a key. The
+engine kernels are the kernels of v0.37.2. The engine has two small changes: a memory admission refusal now exits with
+code 4, and a server option given to the engine gets a clear error.
+
+### Network access and the API key
+
+- Setup asks if other machines will use the server, and which address to listen on. On a private LAN address, the
+  question "Use an API key?" defaults to no.
+- A key is required for a public address, except in the Docker image. Private addresses need no key: loopback, RFC1918,
+  link-local and IPv6 ULA (`fc00::/7`). The wildcard addresses `0.0.0.0` and `::` need a key outside the Docker image.
+  IPv4-mapped IPv6, reserved and documentation addresses need a key, also in the Docker image.
+- A start on a private LAN address without a key prints one warning. Every device that can reach the server can then
+  use its sessions.
+- Without a key, the strict Host check stays on, also for a server that you start with `python -m server`. It accepts
+  the loopback names and the bind address. Add the name of a reverse proxy with `--allowed-host`.
+- The Docker image on `0.0.0.0` or `::` still has no default Host list, as in v0.37.2.
+- `./arcane setup --api-key` turns the key on. `./arcane setup --no-api-key` turns it off on a private address and
+  keeps the key file.
+- `./arcane stop` sends no API key when it checks for a running server. It checks only an address of this machine.
+
+### Start, stop and memory
+
+- When the engine stops, the server closes its port and exits with code 3, with or without systemd.
+- When the batch engine refuses a start because of memory admission, it exits with code 4. The user service does not
+  start again after that refusal.
+- The memory checks of the launcher warn about low host memory or busy GPU memory. They no longer stop a start. The
+  warnings name the visible memory holders and suggest a smaller pack, smaller caches or fewer sessions. The checks
+  change no setting and stop no other program. The engine still does its own memory admission check.
+- The stop commands name the visible servers that the launcher did not start. They do not stop those servers.
+- The stop messages tell you when an enabled user service can start again at boot or login.
+- The launcher refuses commands that change the install when you run them as root. `./arcane update --check` changes
+  nothing.
+- The command hints of the launcher and the installer give the full launcher path, also for a path with spaces.
+- The engine tells you when an option (`--host`, `--port`, `--api-key-file`) belongs to `python -m server`.
+- The server warns when `ARCANE_PLE_HOST` does not keep the n-gram table in host memory.
+- [OpenAI clients](docs/OPENAI_CLIENTS.md) gives the request body limit: it follows `--ctx`, and the launcher sets
+  16 MiB.
+
+### Install and update
+
+- The installer accepts `--tag vX.Y.Z` and its alias `--version vX.Y.Z`. The flag overrides `ARCANE_TAG`. It does not
+  pin later updates: an update without `--tag` still selects the newest release.
+- An update with `--tag` of an install that is too old to choose a release stops with a message and changes nothing.
+  Update once without `--tag`, then use `--tag`.
+- The installer prints correct commands for an install path that contains `&` with bash 5.2.
+
+### Setup and build
+
+- The state folder check of setup, doctor and uninstall resolves links as the engine does. A folder under a link that
+  points out of the home folder is refused.
+- The build stamp of the state folder finds the LLVM tools from `ROCM_PATH` and `HIPCC` before `/opt/rocm`.
+- The ROCm 10 stop of setup and update names `--allow-rocm10` once.
+- docs/ARCHITECTURE.md and docs/RESULTS.md name session replay as the exception to the rule that only the request sets
+  its output.
+
+### Known limits
+
+- The known limits of v0.37.2 stay. An engine built from source with the ROCm 10.1 compiler is slower at a 32K prefill
+  than one built with the 7.2.4 compiler. For a source build, use the 7.2.4 compiler.
+- With the disk tier (`--state-dir`) on a slow disk, a state write can wait longer than the 8 s bound of a slot handover.
+  The server then drops that state, and the next turn of that session computes again from the longest saved prefix.
+
+## v0.37.2 (2026-11-15)
+
+Release v0.37.2 has the engine of v0.37.0, built with ROCm 7.2.4. The engine source is the source of v0.37.0. It fixes
+the installer and the image input. v0.37.1 was not released: its changes to setup and update are in this release, and
+its engine (a ROCm 10.1 build) is not.
+
+### Images
+
+- A PNG or WebP with transparency is put on a white background before the resize. Before, the server
+  dropped the alpha channel, so the transparent pixels kept their stored color, usually black. Images without
+  transparency give the same pixels and the same `image_digest` as before. Thanks to @dblaber for the report and the
+  exact repro.
+
+### Build and ROCm
+
+- `make`, `./arcane setup` and `./arcane update` stop when `hipcc` is a ROCm 10 compiler (AMD clang 24 or later),
+  because its engine is slower (a 32K prefill: 42% less). Use ROCm 7.2.4, or add `ALLOW_ROCM10=1` (make) or
+  `--allow-rocm10` (setup, update). With that compiler, `make` uses plain `hipcc` (no split build).
+- An update from v0.37.0 runs the updater of v0.37.0, which does not know `--allow-rocm10`. To update a source build
+  with a ROCm 10 compiler, use `ALLOW_ROCM10=1 ./arcane update`.
+- `./arcane doctor` again tells you to build the engine from source with the ROCm 7.2.4 compiler.
+- The release engine runs on ROCm 7.2.4 and on ROCm 10.1. Its file name is
+  `arcane-engine-v0.37.2-gfx1151-rocm7.2-linux-x86_64.gz`. `./arcane update` reads the ROCm series of the release
+  files: it takes the `rocm7.2` name first and also accepts the `rocm10.1` name. It also reads a SHA256SUMS line in
+  binary mode (`HASH *NAME`).
+
+### Setup and documentation
+
+- Setup, doctor and uninstall use one check of the state folder. Doctor now accepts a state folder that holds engine
+  files.
+- The setup step `[build]` now reads "get the engine (the release engine, or a build with make)". It no longer says "make"
+  when setup downloads the release engine.
+- The build time of about 16 minutes in the installer and the guide is for the ROCm 7.2.4 compiler.
+- docs/ARCHITECTURE.md and docs/RESULTS.md no longer say that the output does not depend on the cache state and that a
+  restored state is bitwise equal (see [session replay](docs/SESSION_REPLAY.md)).
+
+### Known limits
+
+- An engine built from source with the ROCm 10.1 compiler is slower at a 32K prefill than one built with the 7.2.4
+  compiler. This stays so until the register spill fixes ship. For a source build, use the 7.2.4 compiler.
+- With the disk tier (`--state-dir`) on a slow disk, a state write can wait longer than the 8 s bound of a slot handover.
+  The server then drops that state. The next turn of that session restores the longest saved prefix and computes the
+  rest again, so it is slower. Its tokens are those of the normal path and can differ from a run on a fast disk
+  (see [session replay](docs/SESSION_REPLAY.md)).
+
+## v0.37.0 (2026-11-11)
+
+Release v0.37.0 is the engine of train 37. It follows v0.34.0.
+It adds an opt-in long context of up to 524,288 tokens (YaRN), and the installer now finds the ROCm runtime and can
+install a private copy of it. The default configuration (4 sessions of 262,144 tokens) does not use YaRN.
+
+### Long context (opt-in)
+
+- `--ctx` above 262,144 turns on YaRN (factor 2, up to 524,288 positions). It is a start option of the same engine.
+  At or below 262,144 the server sets nothing, and the engine starts as before.
+- A request that needs 262,144 positions or fewer runs with the plain rotary positions, also in a long configuration.
+  A longer request runs with YaRN. A request above 524,288 tokens gets HTTP 400 `context_length`.
+- The named configurations (each needs about the same GPU memory for the session state as the default, about 28 GB):
+
+  | Name | Server flags | Sessions |
+  |---|---|---|
+  | default | `--streams 4 --ctx 262144` | 4 of 262,144 |
+  | long | `--streams 3 --ctx 524288 --short-streams 2 --short-ctx 262144` | 1 of 524,288 and 2 of 262,144 |
+  | two long | `--streams 2 --ctx 524288` | 2 of 524,288 |
+
+  `./arcane setup --layout long` (or `two-long`) writes the flags. `--layout default` goes back.
+- `--yarn-reply-reserve N` (default 32,768) is the reply room that the server counts when it decides the mode of a
+  request: plain when the prompt plus `min(max_tokens, N)` fits in 262,144 positions, else YaRN.
+- A conversation that grows past 262,144 tokens prefills once from its first token, in YaRN mode. Later turns use
+  its YaRN states.
+- Limits of this first version: a YaRN start refuses `--state-dir` (no disk tier), and the host conversation cache does
+  not hold a 524,288-token state. A long conversation resumes only from its session slot.
+- The engine line limit and the default request body follow `--ctx` (4 MiB at 262,144, 8 MiB at 524,288; `--vision`
+  keeps 256 MiB). A prompt that fills the context reaches the engine. You do not need to raise `--max-body-mib`.
+
+### Setup and service
+
+- `./arcane setup` does not lose a restart. When a setup run stops before the restart (a stopped download, for example),
+  the next run restarts the server with the new settings.
+- `./arcane doctor` and `./arcane setup` accept a service that is still loading the model at boot. They no longer
+  report "GPU memory is held by another program".
+- After `./arcane service install`, `./arcane setup` no longer offers the service again, and it names the service logs.
+- `./arcane setup` restarts a server that `./arcane start` made when a setting changed.
+- The "Host header is not allowed" message names the command for both cases.
+
+### ROCm
+
+- Current ROCm. Arcane recommends the current ROCm (10.1 tested) and supports ROCm 7.2.4. Setup passes both with no message and
+  asks for no older version. The guide's first step says "install the current ROCm (10.1 tested)".
+- The release engine was built with ROCm 7.2.4. It was checked on the ROCm 10.1 runtime and on ROCm 7.2.4 with the same
+  greedy tokens. The speed numbers of this release come from ROCm 7.2.4.
+- Private runtime. When a machine has no HIP runtime, `./arcane setup` offers a private copy of the ROCm 10.1 runtime (90 MB from
+  AMD's package index, with a sha256 check of each file). The default answer is yes. Script use: `--private-runtime yes|no`.
+  It needs no root and changes no system package. `./arcane uninstall` removes it. A system ROCm is always used first.
+- Kernel parameters. When the GPU memory check fails, setup finds the boot method (GRUB, systemd-boot or a unified kernel
+  image) and prints the exact change. It applies the change with `sudo` only after you type `yes`, makes a backup first, and never
+  restarts the machine. `--yes` never applies it.
+
+### Other changes
+
+- Per-request abliteration: with `ARCANE_ABLATE_MODE=request` one engine serves stock and ablated requests (request
+  field `ablate`). `--model-name NAME` adds a second public model name; its `-abliterated` form selects the ablated mode.
+- The server accepts `reasoning` as another name of `reasoning_content`, and treats an empty or null value as absent.
+- The SSD conversation cache keeps its states over an engine update when the new engine has the same state epoch.
+
+### Speed
+
+- The default configuration has no new speed column: the README speed tables show v0.34.0. The GPU code of the default
+  path is the same as in the gated build of this release; we did not measure its speed against v0.34.0 for this release.
+- The README section "Long context" has rows measured on the release engine of v0.37.0 (4.05 pack, public files,
+  configuration `long`), with the power profile, the number of runs and the date.
+
+### Known limits
+
+- With more active agent sessions than slots (for example 6 or 8 sessions on 4 slots), a session can lose its saved
+  state; its next turn then computes the whole prompt again, which takes seconds to minutes at 100,000 tokens or more.
+  The output does not change. A fix is in test.
+
+## v0.34.0 (2026-11-09)
+
+Release v0.34.0 is the engine of train 34. It follows v0.33.1.
+It has a security hardening of the server, the installer and the update, and it makes the measured speed configuration the
+default of the service. The security changes are listed first. The speed paragraph names the numbers.
+
+### Security
+
+- API key. A key is required for an address that is not loopback, except in the Docker image. Give the key as a file with
+  `--api-key-file PATH`. Without it, a start on such an address exits with code 2 before the model loads. Every route but
+  `GET /health` then needs the key.
+- Docker. The image allows `--host 0.0.0.0` (and `::`) with no key, so the `docker run` line of v0.33 keeps working.
+  The start prints one `WARNING` line that says a published port on all addresses is an open server. Publish the port
+  only to `127.0.0.1` (`-p 127.0.0.1:8790:8790`), or use a key. A key stays optional in the container: mount a key file
+  and pass `--api-key-file` to reach the port from other machines. See [docs/DOCKER.md](docs/DOCKER.md).
+  The switch also needs the file `/.dockerenv` or `/run/.containerenv`, so it does nothing on a host.
+  Do not use `--network host` with no key: the container then opens the network of the host.
+- Docker and the Host list. The image has no Host list by default, so with no key a web page can reach a published port
+  through DNS rebinding. The service outside Docker (`./arcane setup` and `./arcane start`) has a Host list by default.
+  To turn the list on in the image, set `-e ARCANE_ALLOWED_HOSTS=localhost,127.0.0.1,[::1]`, or use a key
+  (`--api-key-file`). The Dockerfile sets no default.
+- Uninstall removes less. `install.sh uninstall --remove-models` and `./arcane uninstall --remove-models` remove the
+  pack folders that setup makes. They no longer remove the whole models folder. They remove the state folder only when
+  setup made it (setup writes a record in `.arcane/state-dir.json`). A folder that holds other files, such as
+  `~/.cache`, is refused as a state folder at setup. A pack that you keep stays, also when the models folder is the
+  install folder itself or is reached through a link. The command stops with exit 1 when the server does not stop. The
+  uninstall of an old install (made before `./arcane uninstall` existed) now takes the lock of the update and stops
+  when an update was cut off.
+  `--remove-models` also looks inside the state folder: it removes the folder only when it holds nothing but what the
+  engine writes there (`write-ledger` and the identity folders). Otherwise it keeps the folder and says why.
+- Update keeps your files. The update stops with exit 1 and a list when a file of yours (tracked by git or not) is in a
+  folder that the update replaces, for example `docs/` or `tools/`. Before, the update deleted such a file. Files at
+  the top level are carried over as before. Tool caches such as `__pycache__` are not counted.
+- Update changes the Python packages after your yes. pip no longer changes `.venv` before the question. The update
+  records the exact old versions first (`pip freeze --all`, so pip, setuptools and wheel too). A rollback puts them back
+  and removes the packages that the new requirements added.
+- `install.sh` stops when it runs as root (exit 2). It downloads over https only: a redirect to `http://` is refused.
+  It stops (exit 4) when the files that `git clone` fetched are not the commit of the release tag, for example when a
+  branch has the name of the tag. It asks for sudo once for all missing packages, not once for the tools and once for the
+  libraries. With `--source-build` it still downloads the release list and the manifest (not the engine) and refuses a
+  tag whose commit is not the commit in the manifest.
+- `install.sh` finds a `python3` that cannot make a venv (stock Ubuntu has no `python3-venv`). On Debian and Ubuntu it
+  adds `python3-venv` to the one package question. Before, setup stopped at the venv step.
+- The timer template `arcane-update.service` runs `./arcane update --yes`. It ran `make update` before.
+- Connection limits. A request head must arrive within 10 seconds. A server with a key holds at most 16 connections
+  for each address that have not sent the key (after a grace time of 2 seconds), and closes the oldest connection of
+  the busiest address when all 256 slots are full. When every address holds one connection, only a connection older than
+  the grace time can be closed, and a new connection is refused with HTTP 503 if none is. An IPv6 `/64` counts as one
+  address. A server with no key has the head limit only.
+- Host list for the service. `./arcane setup` and `./arcane start` start the server with
+  `--allowed-host localhost,127.0.0.1,[::1]` and the bind address. This stops DNS rebinding. Add the name of a reverse
+  proxy with `./arcane setup --allowed-host NAME`. The remote access guide in the repository (`docs/REMOTE_ACCESS.md`) has the steps.
+  When the service runs and a setting changed (the list, the key or the address), `setup` restarts the service, so the
+  running server uses the new setting. `setup --api-key` on a configured host now starts the server in the same run.
+  A server that you start with `python -m server` is not changed.
+- Request-ID header. The server refuses `Authorization`, `Proxy-Authorization`, `x-api-key`, `Cookie` and `Set-Cookie`
+  as the name of the client request-ID header.
+- The `arcane` command checks a whole value with `fullmatch` (for example a tag). A trailing newline is
+  not accepted any more.
+
+### Speed
+
+- Measured speed. The [README](README.md) speed tables have a v0.34.0 column. It is the ladder run of Nov 7, 2026 on a
+  build of this release (it differs from the release engine in the version text only), with the public files, the
+  balanced power profile and the six words below. The GPU clock was 2,303 MHz on the 4.05 pack and 2,292 MHz on the 3.05
+  pack. Against v0.33.0, decode with 4 sessions reads +3.9% on the 4.05 pack and +9.0% on the 3.05 pack, decode at 32K
+  reads +3.8% (4.05 prose) and +3.8% (3.05 code), and the cold prefill rates are within 1.1% on both packs
+  (4.05 at 32K: -1.1%; the two runs of that row differ by 1.1% themselves). Serial decode with no speculation is
+  within 0.5%. The charts and the by-length text of the README still show v0.33.0, because no chart run was made for
+  this release.
+- The service has the measured configuration. `./arcane start` and the `docker run` line of docs/DOCKER.md set the words of
+  the README speed table: `ARCANE_PLE_HOST=1`, `ARCANE_COMPACT_STATE=1`, `ARCANE_PLE_FETCH=1`, `ARCANE_DRAFT_HEAD=q2`,
+  `ARCANE_DRAFT_CHAIN=hc8,lead` and `ARCANE_PF_LAUNCH_ROWS=16384+128`, with 4 streams of 262,144 tokens,
+  `--conversation-cache-mib 9700` and `--host-reserve-mib 11264`. The 4.05 pack no longer pins 8,192 launch rows. The draft
+  words change drafts only (the verify pass checks every draft). In the engine they stay off unless set.
+  A word that you set in the environment of `./arcane start` stays as you set it; the six words are defaults.
+- `python -m server` keeps `--conversation-cache-mib` at 0 (off). It now prints one NOTICE line at start that names the
+  flag and the value of the service, because a server with no cache prefills a whole conversation again on every turn.
+
+### Build
+
+- The engine `build-info` records the compile settings (`GPU_ARCH`, `HIPFLAGS`, `CPPFLAGS`, `LDFLAGS`, `LDLIBS`,
+  `ROCM_PATH`), the hipcc variables `HIPCC_COMPILE_FLAGS_APPEND`, `HIPCC_LINK_FLAGS_APPEND`, `HIP_CLANG_PATH` and
+  `HIP_DEVICE_LIB_PATH`, and the version of
+  `hipcc`. `make release-engine` refuses an engine that was built with other settings than the defaults, and an
+  engine whose compiler version is unknown.
+- The fault test (`tools/service_faulttest.py`) step N9 runs its server under `timeout`, in the session of the driver,
+  so the server ends at its life limit even when the driver is killed.
+
+### Known issues
+
+- While the service starts (systemd state `activating`, for example during the model load after a boot), `./arcane doctor`
+  and `./arcane setup` report the check "GPU memory is free" (`gpu-free`) as failed, because the starting server already
+  holds GPU memory. Wait until `./arcane service status` shows `active (running)`, then run the command again.
+- When `./arcane setup` changes a setting while the service runs, and setup stops before its end (for example during a
+  download), a second run of `./arcane setup` does not restart the service. The server then keeps the old setting. Restart it
+  with `./arcane service restart`.
+
+## v0.33.1 (2026-11-05)
+
+Release v0.33.1 is a patch release of v0.33.0. It has two fixes and one server option that is on by default.
+The fixes are the end-of-turn guard and the top-N log-probabilities of a scoring request that the cache
+answers in full. Thanks @m-max for both reports and for the pull request.
+
+### Fixes
+
+- End-of-turn guard (thanks @m-max). A model can write an end-of-turn token (`<|im_end|>` or
+  `<|endoftext|>`) inside its reasoning or inside a tool call, for example when it quotes a chat template. The reply
+  then ended at once, with finish reason `stop`, no content and no tool call. The server now keeps that token as plain
+  text and the model goes on. The limit is 16 times for each reply in the reasoning and 4 times for each reply in a
+  tool call. After the limit the token ends the reply as before, and an end-of-turn token in the answer itself always
+  ends the reply. The guard acts on chat requests only, not on `/v1/completions`, and not when the kept text would pass
+  the thinking cap or leave no room for the reply. Each kept token starts a new engine job, so on a busy server a kept
+  token can add a short delay (not measured). The option is `--end-of-turn-guard on|off` (default on); `off` gives the old behavior. The count of kept tokens is in
+  `usage.completion_tokens_details.end_of_turn_kept`, and each kept token writes one `arcane_end_of_turn_kept` line
+  to stderr with no model text. Two fixes to the pull request are in this release. A tool call whose argument holds a
+  call tag, such as a path or a quoted template, no longer looks open after it closes. A `stop` string of the client
+  that the kept text matches now ends the reply.
+- Scoring log-probabilities on a cache hit (thanks @m-max). A `/v1/completions` request with `logprobs` or
+  `top_logprobs` (`max_tokens` 1, temperature 0) whose whole prompt the cache answered returned the top-N list of a
+  later decode step, not of the end of the prompt. The token was right, the list and the value of the chosen token
+  were wrong. The engine now reads the saved row of the prompt end. Every release since v0.26.0 has this fault.
+  A request that the cache does not answer in full, a chat request and a sampled request were not affected.
+  On an older release, send `cache_control` `bypass` with the scoring request. This release fixes the top-N list only.
+  The token difference after a session replay stays a documented limit (`docs/SESSION_REPLAY.md`).
+- The `Dockerfile` default release tag and the build lines in `docs/DOCKER.md` are v0.33.1.
+
+### Speed
+
+- This release has no new speed numbers. The numbers in the [README](README.md) tables and charts are the v0.33.0
+  numbers. The one engine change reads a saved row on the path of a temperature 0 request that asks for
+  log-probabilities, and no other request runs it. The guard runs in the server and acts only on an end-of-turn token.
+  This release changes no prefill or decode arithmetic. We did not run a new speed measurement for it.
+
+### Checks
+
+- A token gate of a test build with the scoring fix, against the engine of daily use, gave byte-identical greedy tokens on
+  both packs (4.05 and 3.05). The same test build gave the same top-N list for a cache hit and for a `bypass` request
+  on two synthetic prompts. The engine source of that test build is the same as in this release, except the version
+  string. The numbers are results of that test binary, not of the build of this release.
+- `make test-cpu` passes on the export tree and `make test-fast` on the private tree. The export scan with gitleaks
+  reports no finding.
+
+## v0.33.0 (2026-11-04)
+
+Release v0.33.0 is the engine of train 33. It follows v0.32.0.
+It has one speed option, one speed change for a second chat, and three fixes. The option is a read hint for the n-gram
+(PLE) table when the table is in host memory. The change for a second chat is the late copy of the shared header point.
+The fixes are the start-time memory message, a reply with no tokens in the vision check, and the fixed-state size on the
+start line. The two draft switches and the smaller arena of v0.32.0 are in this release too.
+
+### Speed
+
+- `ARCANE_PLE_FETCH=1` (opt-in, default 0; needs `ARCANE_PLE_HOST=1`) adds a read hint to the host gather of the n-gram
+  table. The bytes are the same. In the runs by context length (Nov 3, 2026, same tool and prompts, public files) the rate
+  against v0.32.0 changes by +1.5% to +2.6% for prefill and by +1.7% to +2.9% for decode on the 3.05 pack, at every length
+  from 32K to 250K. On the 4.05 pack prefill changes by -1.8% to +1.9% and decode by -3.2% to +0.4%; prefill reads 1.2%
+  higher at 32K and 1.8% lower at 192K, and decode reads equal at 32K and 3.2% lower at 250K. The two runs are on the same
+  day but not in one session, so we do not claim a gain or a loss on that pack.
+- The late copy of the shared header point lets a second cold chat use the header point of its first block, also when
+  the server runs several slots. It acts only with `ARCANE_EXACT_RESUME=1`. A night run of Nov 1 to 2, 2026 measured a
+  test build of Nov 1, 2026 with this change against the train 32 engine, both with `ARCANE_EXACT_RESUME=1`. All of
+  its checks passed: the token gates on both packs, the exact-extend load, short and long groups on both packs, and 4
+  pairs of the burst and sequential times to first token, pooled at 0.927 of the old build (7.3% lower). These are
+  numbers of that test build, not of the build of this release. The runs by context length did not set
+  `ARCANE_EXACT_RESUME`, so the tables and the charts do not include this change.
+- The v0.33.0 column of the [README](README.md) tables and the charts is the release ladder and the runs by context
+  length, measured Nov 3, 2026 on the build of this release, balanced power profile (GPU clock 2,289 to 2,295 MHz for
+  the ladder), with the public files and no tuned draft head file.
+  The v0.32.0 column of the same tables is the ladder run of Nov 3, 2026. It has no 4-session value on the 4.05 pack
+  (one session of each run stopped early) and one run on the 3.05 pack. The runs use `ARCANE_DRAFT_HEAD=q2`,
+  `ARCANE_DRAFT_CHAIN=hc8,lead` and `ARCANE_PF_LAUNCH_ROWS=16384+128`, as v0.32.0 did.
+- The engine of this release adds the mem-error text, the fixed-state field and the HF vision loader after the chart
+  binary was built. These changes act at start or at load and change no prefill or decode arithmetic.
+
+### Exactness and checks
+
+- The output tokens of a request do not change with the PLE read hint: it reads the same table bytes. The late copy of
+  the header point keeps the exact state (296 rows restored in both packs of the night run) and the token gates and
+  exact-extend groups passed on both packs.
+- The engine of this release is the build that our own server ran in daily use on Nov 4, 2026, plus the start-time
+  and load changes named under Speed. We publish after that day.
+- `make test-cpu` passes on the export tree and `make test-fast` on the private tree. The export scan with gitleaks reports no finding.
+
+### Fixes
+
+- The start-time memory refusal names the free host and device memory, the size of the state that does not fit, and a
+  setting that the same check accepts. The example is a 1-stream 256K request in Docker (8.5 GiB free, 9 GiB reserve):
+  the message now says that all of the state is already allocated, and that a lower `--streams` or `--ctx` cannot help.
+  The accept or refuse decision does not change.
+- The vision token check fails only a reply with no tokens. A reply that ends with a natural stop after a few tokens no
+  longer fails the check.
+- The compact-state start line prints the fixed part of one slot's state as `fixed_state_bytes=<n>`, after
+  `logical_state_bytes`. The field carries sizes only, never request content. A dashboard can draw the KV band and the
+  recurrent band separately.
+- A `Dockerfile` builds the engine for gfx1151 from a pinned release tag and installs the HTTP server; the image
+  holds no model. `docs/DOCKER.md` lists the tested versions and the run line.
+- `tests/draft_tally_test.cpp` compiles with g++ 13 and glibc 2.39 (Ubuntu 24.04). The compiler read the comma in the
+  compared type as a second macro argument. A second pair of parentheses keeps the argument whole, and the test checks the
+  same thing. This is a test-only fix, with no change to the engine. The public CPU tests job failed on this line
+  (thanks @m-max).
+- The cache rule in `docs/ARCHITECTURE.md` names its exception: a turn that resumes from the
+  answer of an earlier turn (session replay) keeps the rows that the decode path wrote for that answer, so a later
+  restore of that session is not bitwise equal to a cold prefill. A hit on a snapshot or a block entry
+  still gives the same bits as a miss. Docs only (thanks @m-max).
+
+### Measurements
+
+The speed numbers above are on one machine (Strix Halo, 128 GB) with the balanced power profile and the same tool as
+v0.32.0. The tables for both packs, with the run counts and the GPU clock, are in `docs/RESULTS.md`.
+
+## v0.32.0 (2026-11-03)
+
+Release v0.32.0 is the engine of train 32. It follows v0.31.0.
+It has three speed changes and one loader fix. The speed changes are a low-bit draft head for the MTP drafts, a draft chain that overlaps the first draft pass with the server work, and a smaller prefill stage arena that lets a prefill launch of 16,384 rows fit on the 4.05 pack. The loader fix is for a checkpoint with a plain HF vision tower (see Fixes).
+The two draft changes are opt-in switches (default off). The arena change is on by default.
+
+### Speed
+
+- Decode is faster. `ARCANE_DRAFT_HEAD=q2` makes the MTP draft head read a 2-bit copy of its rows for coarse logits. The 8 best blocks of 128 tokens are
+  then recomputed from the EXL3 tiles. The draft changes only; the verify pass checks every draft, so the output does not change.
+  `ARCANE_DRAFT_CHAIN=hc8,lead` changes the draft calls: `hc8` reads the hyper-connection weights of the MTP layer as int8, and `lead` starts the first
+  MTP pass of the next round while the server handles the tokens of the step. `ARCANE_DRAFT_HEAD` and `ARCANE_DRAFT_CHAIN` are unset by default.
+- The prefill stage arena is smaller. Row buffers of the attention and MoE views share bytes where their lifetimes do not overlap. At the launch of
+  16,384 rows (`ARCANE_PF_LAUNCH_ROWS`, the default, `16384+128`) the arena is 2,174 MiB instead of 4,656 MiB (2,482 MiB less). The arithmetic does not change.
+  The launch of 16,384 rows now fits on the 4.05 pack with the long-context layout.
+- Gate numbers (4.05 pack, ABAB, 4 pairs, order 2 AB and 2 BA, order-corrected; the v0.32.0 engine with `ARCANE_DRAFT_HEAD=q2`, `ARCANE_DRAFT_CHAIN=hc8,lead`
+  and `ARCANE_PF_LAUNCH_ROWS=16384+128` against the v0.31.0 engine with its own launch rows of 8192+128; both engines with the same tuned draft head file, which is not part of the release; the cold prefill gain includes the launch-row change):
+  cold 32K prefill +4.21% (se 0.14%, faster in 4 of 4 pairs), decode of 4 sessions at 32K +4.45%, decode of 1 stream with code text +2.07%, serial decode +0.55% (se 0.07%, a small change),
+  energy per arm -3.2%. D1 (mixed text, 6 pairs): +4.09%, equal token IDs in 30 of 30 requests of every pair.
+- Measured Nov 3, 2026 on the build of this release, balanced power profile, in the runs by context length (32K to 250K), same tool and prompts as v0.31.0, public files, no tuned draft
+  head file: cold prefill against v0.31.0 changes by +1.0% to +3.4% on the 4.05 pack (v0.31.0 measured Nov 1, v0.32.0 on Nov 3) and by -1.9% to -1.0% on the 3.05 pack (v0.31.0 measured Nov 2, v0.32.0 on Nov 3);
+  decode changes by +2.8% to +4.7% on the 4.05 pack and by +0.9% to +2.6% on the 3.05 pack. The v0.32.0 runs set `ARCANE_DRAFT_HEAD=q2`, `ARCANE_DRAFT_CHAIN=hc8,lead` and launch rows 16,384, and also
+  `ARCANE_PLE_HOST=1` and `ARCANE_COMPACT_STATE=1`. The v0.31.0 runs set neither draft switch, and on the 4.05 pack they used 8,192 launch rows.
+  On the 3.05 pack both builds used 16,384 launch rows; prefill reads 1.0% to 1.9% lower at every length with a higher GPU clock. The runs are on different nights (Nov 2 and Nov 3) and there is no same-night
+  comparison, so we do not know yet if this is a loss. With the defaults (no `ARCANE_DRAFT_HEAD` and no `ARCANE_DRAFT_CHAIN`) we expect decode as in v0.31.0; we did not measure the defaults.
+  The vision loader fix of this release came after these runs; it changes only the vision load path, not prefill or decode.
+  The tables and the run counts are in `docs/RESULTS.md` (section Decode by context length).
+- The release ladder row of v0.32.0 is not in the tables: the ladder run of Nov 3 did not complete, and the row comes with v0.33.0.
+
+### Exactness and checks
+
+- The output tokens of a request do not change with speculation, the draft head, the draft chain or the arena: the verify pass checks every draft, and the arena change does not change the arithmetic.
+- Token gates on both packs (4.05 and 3.05) with the three switches on: the output tokens equal the v0.31.0 engine on the fixed gate set (CHAIN PASS).
+- The exact-extend load gave the same token IDs on both packs: 6 of 6 cases each.
+- A memory soak of 3 runs passed (lowest free memory 13.1 GiB, 124 turns and 123 cache hits per run).
+- `tests/stage_plan_test.cpp` reproduces the old arena sizes and checks that the live buffers of each pass stay disjoint. The draft head and the draft chain have GPU and host tests
+  (`tests/draft_quant_test.hip`, `tests/draft_chain_switch_test.cpp`).
+
+### Abliterated mode on both packs (opt-in)
+
+- `docs/ABLITERATED.md` now covers the 4.05 pack. `tools/ablation_pack.py repackage` makes the 4.05 copy of the public andrevp sidecar from the downloaded file
+  and refuses to write it unless the copy has the sha256 that the engine pins. Arcane hosts no sidecar file. The mode is off by default.
+- The sidecar was tuned on the 3.05 pack. On the 4.05 pack we measured (26 to 29 Oct 2026): 0 of 25 harmful prompts refused (stock 25 of 25); KL from the 16-bit model
+  0.0248 against 0.0206 (896 positions); decode 2.7% slower; cold prefill 1.3% slower at 32K. 2 of 2,337 turns had a tool call that came back as text
+  (0 of 10,721 on stock builds). The page lists the details and the responsibility note.
+
+### Fixes
+
+- History messages may carry `reasoning` next to or instead of `reasoning_content` (LiteLLM and Hermes send both). An empty or null value counts as absent. Only two different non-empty texts, or a value that is not a string, give a 400. Request errors now name the field and the message index (`messages[N]`) (thanks @dblaber).
+- A checkpoint whose vision tower is in plain HF format (BF16, no EXL3 tower) now runs vision when `vision_k6.safetensors` from the stock 4.05 pack is in the model folder. Without that file, `--vision` stops at start with a message that names the file and the `hf download` command. The engine runs the stock EXL3 tower from `vision_k6.safetensors` and does not use the HF tower of the checkpoint; images are exact only when the HF tower holds the stock weights. The loader also accepts BF16 for the patch embedding and the vision biases and converts them to F16 at load (thanks @OleksKon).
+- `repetition_penalty` at `1` or null is now accepted and has no effect, like `presence_penalty` and `frequency_penalty`
+  at `0`. It was refused as an unknown field. Any other value returns HTTP 400.
+
+### Measurements
+
+Every speed number above except the last two bullets of Speed is on the 4.05 pack, measured with an A/B script on one machine (Strix Halo, 128 GB), alternating the old and
+new build in balanced order, with the balanced power profile. The tables for both packs, with the run counts and the GPU clock,
+are in `docs/RESULTS.md`.
+
+## v0.31.0 (2026-11-02)
+
+Release v0.31.0 is the engine of train 31. It follows v0.30.0.
+It has one engine change: the sparse attention step of prefill (the QSA union flash) uses a new kernel. The output is exact.
+The decode path does not change. The server, the cache and the options do not change.
+
+### Speed
+
+- Prefill is faster (measured at 32K and 130K on the 4.05 pack, see below). The new kernel `QsaUnionStageKernel` replaces
+  `QsaUnionHalfQKernel` in the QSA union flash (12 attention layers). It does the same arithmetic in the same order, so
+  the bytes are equal. It splits the work between two groups of waves: loader waves bring K and V into LDS with buffer
+  loads, one step ahead, and the other waves run the QK chain, the softmax and the P V step. It is a build-time constant
+  (`kQsaUnionStage` in `engine/layers/kernels/prefill_qsa_union.h`), not a `ARCANE_*` switch. Set it to `false` and
+  rebuild to get the old kernel.
+  - First gate (an engine build of Oct 30 with the new kernel against the same engine without it; 4.05 pack; ABAB, 4 pairs,
+    order-corrected): cold 32K prefill +2.62% and cold 130K prefill +3.86%.
+  - Against the v0.30.0 engine (4.05 pack; ABAB, 4 pairs, order 2 AB and 2 BA, order-corrected): cold 32K prefill
+    +2.91% (medians of the arms: 1,729 and 1,766 tok/s), faster in 4 of 4 pairs; the tool rated this as within noise, because the old arm spread 3.4%.
+- Measured Nov 1 to 2, 2026 on the build of this release, balanced power profile, in the runs by context length (32K to 250K), same tool and prompts as v0.30.0:
+  cold prefill against v0.30.0 changes by +1.6% to +4.5% on the 4.05 pack (both measured Nov 1) and by +2.6% to +4.7% on the 3.05 pack (v0.30.0 on Nov 1,
+  v0.31.0 on Nov 2, a repeat; public files, no tuned draft head file); decode changes by -0.2% to +2.1% and -0.3% to +0.4%. The tables and the reason for the
+  repeat are in `docs/RESULTS.md` (section Decode by context length).
+
+### Exactness and checks
+
+- Token gates on both packs (4.05 and 3.05): the output tokens are equal to the old kernel on the fixed gate set.
+- The bench `bench/qsa_attn.hip` compares the new kernel with a verbatim copy of the old one (`bench/kernels/qsa_attn_trunk.h`)
+  on 9 shapes, and 3 deliberate errors in the new kernel must show a difference. All checks passed.
+- The exact-extend load (a restore of a long state against a cold prompt) gave the same token IDs on both packs: 6 of 6 cases.
+- Decode: D1 (6 pairs, 4.05 pack, against the v0.30.0 engine, both engines with the same tuned draft head file, which is not part of the release) is within noise (corrected ratio 0.9987), and the token IDs are equal in all
+  30 of 30 requests of every pair. A memory soak of 3 runs passed.
+
+### Measurements
+
+Every speed number above except the last bullet of Speed is on the 4.05 pack, measured with an A/B script on one machine (Strix Halo, 128 GB), alternating the old and
+new build in balanced order, with the balanced power profile. The tables for both packs, with the run counts and the GPU clock,
+are in `docs/RESULTS.md`.
+
+## v0.30.0 (2026-10-31)
+
+Release v0.30.0 is the engine of train 30. It follows v0.26.1.
+The v0.26.1 engine is the v0.26.0 engine (v0.26.1 changed docs and one tool). So this list covers all engine changes since v0.26.0.
+It makes prefill and decode faster, adds a gateway request id to the server log, and stops at a bad draft head file.
+Every change below keeps the output exact, except where the text says that it is opt-in.
+
+### Speed
+
+Against v0.26.0 on the same machine with the same tool and prompts (v0.26.0 measured Oct 28 to 29, v0.30.0 on Oct 31; balanced power profile,
+prefill launches of 8,192 rows): cold prefill is 5% to 6% faster on the 4.05 pack and 8% to 11% faster on the 3.05 pack, from 32K to 250K
+(8% to 9% against v0.26.0 measured the same night). Decode is 6% to 8% faster on the 4.05 pack from 64K to 250K (same reply text, same tokens
+per verify pass). On the 3.05 pack, decode is about equal (-2% to +1% against v0.26.0 measured the same night). The 3.05
+decode values come from builds that used a tuned draft head file that is not part of the release. In the ladder, decode with 4 sessions on the
+4.05 pack reads 4% lower (102.4 against 106.9 tok/s); we have not found a cause. The tables are in docs/RESULTS.md in the repository.
+
+- Long prompts prefill in launches of 16,384 rows (was 8,192). The MoE layers have tile kernels for launches of 8,192
+  rows or more. Method: one lease on Oct 25, 4.05 pack, same prompts, engine build of that date with the tile kernels, three arms in
+  ABC order (not ABAB). Cold 32K prefill is 3.1% faster (1,746.7 tok/s) and cold 130K is 3.0% faster, with equal token IDs.
+  The launch needs more device memory: the stage arena is 4,656 MiB instead of 2,346 MiB (3.3 GB more in total).
+  To keep the old size, set `ARCANE_PF_LAUNCH_ROWS=8192+128`.
+- The dense prefill GEMMs have a new half-precision kernel. The kernel is 4.4% to 4.8% faster per call, and its output
+  bytes are equal to the old kernel. Method: ABAB, 4 pairs, 4.05 pack. Cold 32K prefill is 1.3% faster
+  (1,709.95 to 1,732.60 tok/s) and cold 130K is 1.2% faster, in 4 of 4 pairs. Energy per prompt is 1.2% lower.
+- Decode with several sessions is faster. A new MoE kernel (`ARCANE_MOE_B128`, default now 12) serves the verify
+  passes of 2 to 16 rows with a capped grid. Method: ABAB, 6 pairs, 4.05 pack, no draft head file, 4 sessions at 32K, measured on an earlier build
+  (train 28, switch value 3; the default is now 12, which we did not measure the same way). Decode total was 8.3% faster, in 6 of 6 pairs. Serial decode and cold prefill do not change (within 0.1%).
+  The start check stops the server with a clear message if the grid is under one block.
+  To go back to the old kernel, set `ARCANE_MOE_B128=0`. A bad value stops the start with exit code 2.
+- The server now starts the weight lookahead for batched passes. Method: ABAB, 6 pairs, 4.05 pack. Serial decode
+  through the server is 2.9% faster, in 6 of 6 pairs.
+- Serial decode on the 4.05 pack is 1.7% faster with a new exact kernel for the hyper-connection weights
+  (ABAB, 5 pairs, equal token IDs).
+- Other exact prefill changes: a deeper load pipeline in the MoE gate and up kernel, row tiles for MoE prefill from
+  1,024 rows, a fused GDN scan, and a carried GDN scale. The tail rows of a prompt join the next launch.
+  Each one is bitwise equal to the old path. We do not claim a separate gain for them.
+
+### Conversation cache
+
+- A cache restore of a long state uses far less host memory. The host copy of a spill to the disk tier fell from
+  3.1 to 5.2 GB to about 250 MB, written in pieces of 8 MiB. The state is restored exactly: a restore of 18,285 tokens
+  gave the same token IDs as a cold prompt.
+- A fix makes the write ledger of the disk tier exact: the day count no longer adds a file twice when two block writers
+  charge at the same time.
+- `ARCANE_EXACT_RESUME` (opt-in, default 0) makes the resume of a longer prompt equal to a cold prompt. It costs at
+  most 20 extra prefill rows, one small launch and one save per prompt. See `docs/SESSION_REPLAY.md`.
+  On the default path, a resume point 1 to 8 rows below the end of a bulk launch is now refused, so more resumes
+  equal a cold prompt.
+- `ARCANE_LAZY_SHADOW` (default off) is a check for testing: it keeps the old eager copy and compares each piece.
+
+### Server
+
+- New option `--client-request-id-header NAME` (also `ARCANE_CLIENT_REQUEST_ID_HEADER`). The default header is
+  `X-Client-Request-Id`. A valid value (1 to 64 letters, digits and `_ . : -`) goes into every `arcane_prefill`,
+  `arcane_decode`, `arcane_turn`, `arcane_error` and `arcane_cancel` line as `client_request_id`. A gateway can
+  pair a request with its lines when requests overlap. The value never goes into a reply.
+- If `ARCANE_MTP_SIDECAR` names a file that is missing, or one that replaces fewer than 17 tensors, the engine now
+  stops with exit code 2 and the line `mtp sidecar error`. Before, the engine ran on, and the exact verify step hid the fault: only the draft acceptance fell.
+- The engine writes an `active config:` line at start. It lists the `ARCANE_*` switches that the environment sets,
+  with their values. A value with a path shows as `(path)`, and the draft head file shows as its size and a hash prefix.
+
+### Build
+
+- `make split-facts` and `SPLIT_CHECK=1` (default) keep the parallel build exact: a part that sees other compile facts
+  than the whole module stops the build. Run `make -j 8 split-facts` when the build says `argument facts drift`.
+  `SPLIT_CHECK=0` skips the check. See `docs/BUILD.md`.
+- `ARCANE_GDN_VERIFY` (default off) is a GDN verify kernel that is bitwise equal. `ARCANE_HC_WMMA=2` (default off)
+  reads int8 hyper-connection weights. It is a quality change, so it stays off.
+
+### Measurements
+
+Every number above is a speed change on the 4.05 pack, measured with an A/B script on one machine (Strix Halo, 128 GB),
+alternating the old and new build in balanced order. The tables for both packs, with the run counts and the GPU clock,
+are in `docs/RESULTS.md`. The speed table of the README compares v0.30.0 with v0.26.0 and v0.22.0.
+
+## v0.26.1 (2026-10-25)
+
+- README: new section "16-bit n-gram table (opt-in, experimental)" with one command, `python tools/ngram16/fetch.py`, that downloads only the 33 source files (104.3 GB), builds the BF16 table and checks its size and sha256. Opt-in with `ARCANE_PLE_HOST=1 ARCANE_PLE_BF16=<file>`.
+- `docs/OPENAI_CLIENTS.md`: request fields and refusals for OpenAI clients (pull request 1).
+
+## v0.26.0 (2026-10-24)
+
+Release v0.26.0 is the engine of train 26. It follows v0.22.4.
+It adds new packs, a faster build, a conversation cache that explains its misses, and a way to update.
+
+### New packs
+
+- The loader reads the `h6_ng8` EXL3 packs from turboderp, with self-calibrated weights. The sizes are 2.18, 2.68,
+  3.18, 3.68 and 4.18 bits per weight.
+- Each of these packs loads and generates text.
+- Weight widths go from 2 to 8 bits. Routed experts can also have half-bit widths (for example 3.5).
+- The `h6_ng8` packs hold an 8-bit n-gram table. `ARCANE_PLE_BF16` (off by default) reads the n-gram table at
+  16 bits from a file instead. It needs `ARCANE_PLE_HOST=1`.
+- The packs 3.05 and 4.05 stay the qualified packs. The README tables describe them.
+
+### Speed
+
+- Several parts of decode and prefill are faster. Speculative decoding is still exact: the target model checks every draft.
+- A draft chain now stops at a stop token and at the token limit.
+- Long prompts prefill in launches of 8,192 rows. A short last part joins the last launch.
+
+The tables compare v0.22.0 (A) with v0.26.0 (B). A is the engine of train 22. The releases v0.22.1 to v0.22.4 use the
+same engine. Each cell is the median of 5 pairs. The v0.22.0 cell for 4 sessions on the 4.05 pack is the median of 4 pairs, because one pair gave no value. The ratio is B divided by A. For the rows in tok/s, a ratio above 1
+means that v0.26.0 is faster. For the rows in seconds, a ratio below 1 means that it is faster.
+
+Setup: Strix Halo with 128 GB. Each pack ran 5 pairs of A and B, in the order AB, BA, AB, BA, AB. A pair that failed a
+rule (low GPU clock, high disk wait, or a missing value) was run again once. The 4.05 pack had 7 tries (14 runs) and the 3.05 pack had 5 tries (10 runs). The median GPU clock
+was about 2,330 MHz in both builds. The server ran 4 sessions of 262,144 tokens, with MTP on and image input on. Only
+the serial row has MTP off. The cold rows use prompts that no cache has seen.
+
+**4.05 bpw pack**
+
+| Row | A: v0.22.0 | B: v0.26.0 | B/A |
+|---|---:|---:|---:|
+| Serial decode, short context (tok/s) | 30.9 | 32.0 | 1.036 |
+| Decode at 32K, 1 session, code (tok/s) | 66.1 | 64.9 | 0.982 |
+| Decode at 32K, 1 session, prose (tok/s) | 49.0 | 49.3 | 1.005 |
+| Decode at 32K, 4 sessions, total (tok/s) | 110.8 | 105.2 | 0.949 |
+| Cold prefill 32K, time to first token (s) | 19.74 | 19.04 | 0.965 |
+| Cold prefill 130K, time to first token (s) | 84.15 | 81.94 | 0.974 |
+| Re-send of the same 32K prompt, time to first token (s) | 1.872 | 0.021 | 0.011 |
+
+**3.05 bpw pack**
+
+| Row | A: v0.22.0 | B: v0.26.0 | B/A |
+|---|---:|---:|---:|
+| Serial decode, short context (tok/s) | 35.4 | 36.5 | 1.029 |
+| Decode at 32K, 1 session, code (tok/s) | 75.3 | 73.4 | 0.974 |
+| Decode at 32K, 1 session, prose (tok/s) | 59.5 | 59.2 | 0.995 |
+| Decode at 32K, 4 sessions, total (tok/s) | 129.6 | 129.2 | 0.997 |
+| Cold prefill 32K, time to first token (s) | 18.75 | 18.78 | 1.001 |
+| Cold prefill 130K, time to first token (s) | 80.39 | 80.77 | 1.005 |
+| Re-send of the same 32K prompt, time to first token (s) | 1.728 | 0.021 | 0.012 |
+
+What the tables show:
+
+- A prompt that you send again gets its first token in about 0.02 s instead of 1.7 to 1.9 s.
+- Cold prefill is 2.6% to 3.5% faster on the 4.05 pack. On the 3.05 pack it is equal within 0.5%.
+- Serial decode is 3% to 4% faster.
+- Decode with 4 sessions on the 4.05 pack is 5% slower: 110.8 to 105.2 tok/s (0.949). One of the 5 runs of v0.26.0
+  was low (86.4 tok/s). In the 4.05 test, 3 of the 14 runs gave no value for this row: 2 of v0.22.0 and 1 of v0.26.0.
+  This is a known fault of the measurement and is not new in this release. The 3.05 test had no failed run.
+- The 3.05 pack shows no loss with 4 sessions (0.997).
+- Decode at 32K with 1 session varies more between runs in v0.26.0 on the code prompt. The medians are within 3%.
+
+### Conversation cache
+
+- A prompt that you send again restores from the cache in more cases. This includes a prompt that the cache holds
+  in full.
+- A cache miss has a stated cause. The `arcane_turn` line of the server log now has `miss_reason`. On a miss it also
+  has `closest_shared_tokens`, `closest_age_s` and `closest_outcome`.
+- The slot, host and disk tiers count their own lookups and hits (`cache_slot_*`, `cache_host_*` and `cache_disk_*`
+  on each turn line). Each host lookup writes one `cache_lookup tier=host` line.
+- The newest state of a conversation stays in the cache.
+- A slot can copy the state of another slot on the device when the host cache has a miss.
+- The disk tier (`--state-dir`) stores equal blocks once. It reads a state back during a run. A state that the host
+  cache refuses goes straight to disk.
+- The disk files have a new format. At start, the server removes the state files of v0.22 from the state folder.
+  The cache starts empty.
+
+### Server
+
+- `GET /health` answers `{"status":"ok"}` when the engine runs. Use it as a readiness check, for example in llama-swap.
+  This is already in v0.22.1.
+- The server accepts any `Host` header by default. Set `ARCANE_ALLOWED_HOSTS` or `--allowed-host` for a strict list.
+  This is already in v0.22.1.
+- `GET /v1/arcane/version` gives the version and the git commit. `GET /v1/models` has `arcane_version`.
+- The server flags `--temperature`, `--top-k`, `--top-p`, `--min-p` and `--default-max-tokens N|max` set defaults for
+  requests that omit those fields. A field in the request always wins. Without a flag, nothing changes.
+  A request for log-probabilities stays at temperature 0. This is already in v0.22.2.
+- During a speculative turn, the server writes a `arcane_decode` line with draft counters. The line holds counts
+  only. It never holds token IDs or text.
+- A completion with `max_tokens` 1, temperature 0 and no stream accepts `top_logprobs` (0 to 20).
+- With `--serial`, the engine stops a thinking turn at the point where the server closes the think block (the
+  thinking budget, or the end of the answer room), not at `max_tokens`. Before, the engine decoded on to `max_tokens`
+  after the close, and the answer waited behind it. In our GPU test of 2026-10-23, the wait after the forced close fell
+  from 12.0 s to 0.3 s, and the engine made no extra tokens.
+
+### Build
+
+- The engine device code compiles in parallel parts (64 by default). An edit rebuilds only the parts that it changes.
+  `make SPLIT=0` uses plain `hipcc`. `make isa-check` shows that the ISA is equal.
+- The number of parallel compiles follows `make -j`. The default is 1.
+
+### Updates
+
+- The file `VERSION` and the file `CHANGELOG.md` give the release number and the notes.
+- `build/engine/arcane --version` and the server start line show the version.
+- The server asks GitHub once a day if a newer release exists, and prints a notice. It changes nothing. Turn the
+  check off with `--no-update-check` or `ARCANE_NO_UPDATE_CHECK=1`.
+- `make update` moves your clone to the newest release, builds it, and runs a self-test. If a step fails, it restores
+  the previous release. If a kill or a power loss stops an update, the next `make update` or `make rollback` restores the
+  previous release first. `make rollback` undoes the last `make update` (once, with no local changes). It then holds the
+  release that you left: `make update`, and the timer, skip it until a newer release exists.
+- Automatic updates are off. "Updates" in the README shows how to turn on the timer.
+
+### How to update from v0.22
+
+1. Stop the server.
+2. Run `git fetch --tags` and `git checkout v0.26.0` in your clone, then `make`.
+3. Start the server. For later releases, run `make update`.
+
+The cache starts empty after the update. Your pack files and checkpoints do not change.
+
+Needs your action, if you come from v0.22.3 or earlier: a thinking request with `max_tokens` below 1280 and no
+thinking budget now gets no thinking. `--min-thinking-tokens 0` restores the old behavior. If you use v0.22.4, you
+have this change already.
+
+## v0.22.4 (2026-10-23)
+
+A server release for the train 22 engine. It improves thinking requests with a small `max_tokens`. It adds a flag for
+the listen address. The engine did not change.
+
+- New flag `--min-thinking-tokens N` (default 256, range 0 to 262144). With thinking on, the server keeps room for the
+  answer. Before, a small `max_tokens` left thinking 1 token. Now, when thinking would get fewer than N tokens, the
+  server serves the request with thinking off, and the answer gets all of `max_tokens`. The usage block then shows
+  `completion_tokens_details.reasoning_skipped_by: "min_thinking_tokens"`.
+- New flag `--host ADDRESS` (default `127.0.0.1`) sets the listen address, IPv4 or IPv6. For an address that is not
+  loopback, the server writes a warning at start, because it has no authentication.
+- `/tokenize` and `/apply-template` return the prompt that chat sends, also when the server skips thinking.
+
+Needs your action:
+
+- With the default settings, a thinking request with `max_tokens` below 1280 now gets no thinking. This includes a
+  request with no `max_tokens` (the default is 128). To keep thinking, send `max_tokens` 1280 or more, or a thinking
+  budget (`max_thinking_tokens` in the request, or `--max-thinking-tokens` on the server).
+  `--min-thinking-tokens 0` restores the old behavior.
+- If you serve other machines with `--host`, also turn on the strict Host check (`--allowed-host`) and use a firewall.
+
+Requests with a larger `max_tokens` or with thinking off give the same tokens as in v0.22.3.
+
+## v0.22.3 (2026-10-23)
+
+A server release for the train 22 engine. The engine did not change.
+
+- The server accepts `presence_penalty` and `frequency_penalty` when the value is `0` or null. Some clients, such as
+  SillyTavern, send both in every request. The fields have no effect, because the engine has no penalty sampler.
+  Any other value gets HTTP 400.
+
+## v0.22.2 (2026-10-23)
+
+A server release for the train 22 engine. It adds server-level request defaults. The engine did not change.
+
+- New flags `--temperature`, `--top-k`, `--top-p` and `--min-p` set the value for each request that does not send the
+  field. A field in the request always wins.
+- New flag `--default-max-tokens N|max` sets the output tokens for a request that sends no `max_tokens` and no
+  `max_completion_tokens`. With `max`, the request gets all the context room after its prompt.
+- The server checks each value at start. A bad value stops the start with exit code 2.
+- Without the new flags, the server works as before: greedy decoding and 128 output tokens when a request sends no
+  count.
+- The server README names the range of `--top-k` (0 to 248320), says that `"max_tokens": null` gets HTTP 400 with
+  `--default-max-tokens max`, and says that `--short-streams` can make a `max` request wait longer.
+
+## v0.22.1 (2026-10-23)
+
+A fix for the Host check of the server.
+
+- The server accepts any `Host` header by default, so a proxy or a container name works. `ARCANE_ALLOWED_HOSTS` and
+  `--allowed-host` turn on a strict list. A request with two `Host` headers gets HTTP 400 when the list is on.
+- `GET /health` answers `{"status":"ok"}` when the engine runs. It gives HTTP 503 when the engine has stopped.
+- The engine never inherits `ARCANE_ALLOWED_HOSTS`.
+- The server README has an example for llama-swap.
+
+## v0.22.0 (2026-10-21)
+
+The first numbered release. It is the engine of train 22.
+
+- The engine runs EXL3 checkpoints of Qwen3.8-Flash-Next on one AMD Strix Halo APU (gfx1151).
+- Speculative decoding is exact: the target model checks every draft.
+- A local OpenAI-compatible server gives chat, streaming, tools and up to eight sessions on one engine.
+- The conversation cache keeps session states in host memory. An optional disk tier keeps them across restarts.
+- Image input is opt-in (`--vision`).
+- Two packs are supported: `3.05bpw_h5_ng5` and `4.05bpw_h6_ng6`.
+- The README states the measured speed and the distance from the 16-bit model.

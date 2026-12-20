@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Arcane sigil">
+  <defs>
+    <linearGradient id="ag" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5fe4ff"/>
+      <stop offset="0.45" stop-color="#7c6bff"/>
+      <stop offset="1" stop-color="#e06bff"/>
+    </linearGradient>
+    <linearGradient id="ag2" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e06bff"/>
+      <stop offset="0.55" stop-color="#8b6bff"/>
+      <stop offset="1" stop-color="#4dd8ff"/>
+    </linearGradient>
+    <radialGradient id="orb" cx="0.5" cy="0.42" r="0.6">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.35" stop-color="#b9f1ff"/>
+      <stop offset="0.7" stop-color="#7c6bff"/>
+      <stop offset="1" stop-color="#2a166b" stop-opacity="0.9"/>
+    </radialGradient>
+    <radialGradient id="halo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#8b6bff" stop-opacity="0.55"/>
+      <stop offset="0.55" stop-color="#4a2aa8" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#0b0620" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="6" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <circle cx="128" cy="128" r="124" fill="url(#halo)"/>
+
+  <!-- outer rune ring, broken into arcs -->
+  <g fill="none" stroke="url(#ag)" stroke-linecap="round">
+    <circle cx="128" cy="128" r="106" stroke-width="4" stroke-dasharray="118 22 70 24" opacity="0.95"/>
+    <circle cx="128" cy="128" r="94" stroke-width="1.6" stroke-dasharray="6 9" opacity="0.55"/>
+  </g>
+
+  <!-- arcane star: two rotated four-point stars -->
+  <g filter="url(#glow)">
+    <path d="M128 26 L151 105 L230 128 L151 151 L128 230 L105 151 L26 128 L105 105 Z"
+          fill="url(#ag)" fill-opacity="0.16" stroke="url(#ag)" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M128 58 L143 113 L198 128 L143 143 L128 198 L113 143 L58 128 L113 113 Z"
+          fill="none" stroke="url(#ag2)" stroke-width="2.4" stroke-linejoin="round" opacity="0.9"
+          transform="rotate(45 128 128)"/>
+  </g>
+
+  <!-- inner diamond rune -->
+  <path d="M128 78 L178 128 L128 178 L78 128 Z" fill="none" stroke="#c9b8ff" stroke-width="2" opacity="0.65"/>
+  <path d="M128 88 L168 128 L128 168 L88 128 Z" fill="#1a0f4a" fill-opacity="0.55" stroke="url(#ag2)" stroke-width="1.4" opacity="0.8"/>
+
+  <!-- core orb -->
+  <circle cx="128" cy="128" r="25" fill="url(#orb)" filter="url(#glow)"/>
+  <circle cx="128" cy="128" r="31" fill="none" stroke="#9fdcff" stroke-width="1.4" opacity="0.65"/>
+
+  <!-- orbiting sparks -->
+  <g fill="#bff2ff">
+    <circle cx="128" cy="22" r="4.5"/>
+    <circle cx="234" cy="128" r="4.5" fill="#e7b8ff"/>
+    <circle cx="128" cy="234" r="4.5"/>
+    <circle cx="22" cy="128" r="4.5" fill="#e7b8ff"/>
+  </g>
+  <g fill="#ffffff" opacity="0.85">
+    <circle cx="52" cy="60" r="2.2"/>
+    <circle cx="202" cy="52" r="1.8"/>
+    <circle cx="208" cy="196" r="2.4"/>
+    <circle cx="58" cy="202" r="1.8"/>
+  </g>
+</svg>

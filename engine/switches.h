@@ -1,0 +1,181 @@
+// The ARCANE_* switch registry: the only list of engine switches and
+// the only reader of the environment. A read goes through SwitchText (or a
+// parser that takes a SwitchName): a name that is not in kSwitches or
+// kExternalVariables stops the build. tests/test_switch_registry.py checks
+// this table against the engine's reads and against the hand-kept lists in
+// tools/gates.py, tools/batch_gate_report.py and server/backend.py.
+// This header includes no engine code, so kernels/ may include it.
+//
+// Columns: name; kind; default (the behavior when unset); module; issue (0:
+// the switch is older than the issue backlog, Oct 9); decide_by (the train
+// that makes an exact-speed or layout switch the code default or deletes it;
+// 0: no deadline); use (kServe: serve passes it to the engine; kRecord: gate
+// records publish its value); note.
+#pragma once
+#include <cstddef>
+#include <cstdlib>
+#include <unistd.h>
+
+namespace arcane {
+enum class SwitchKind {
+  kNumerics,    // selects a non-bitwise path; docs/ARCHITECTURE.md (Exactness rules), off when ARCANE_EXACT=1
+  kExactSpeed,  // a bitwise speed A/B or rollback
+  kLayout,      // a bitwise memory or storage layout that a profile selects
+  kDiagnostic,  // prints, counts, captures or dumps; outputs do not change
+  kBuild,       // a compile-time macro; the environment does not set it
+  kProfile,     // changes the model on purpose (a user profile input)
+};
+enum SwitchUse : unsigned { kNone = 0, kServe = 1, kRecord = 2 };
+
+struct SwitchInfo {
+  const char* name;
+  SwitchKind kind;
+  const char* default_value;
+  const char* module;
+  int issue;
+  int decide_by;
+  unsigned use;
+  const char* note;
+};
+
+namespace switch_table {
+using K = SwitchKind;
+constexpr unsigned N = kNone, S = kServe, R = kRecord, SR = kServe | kRecord;
+// Sorted by name (a static_assert below checks it).
+inline constexpr SwitchInfo kSwitches[] = {
+  {"ARCANE_ABLATE", K::kProfile, "unset", "model", 0, 0, SR, "abliterated profile: direction file (read only)"},
+  {"ARCANE_ABLATE_ANY_CHECKPOINT", K::kDiagnostic, "off", "model", 0, 0, R, "measurement-only bypass of the ablation geometry check"},
+  {"ARCANE_ABLATE_MODE", K::kProfile, "unset", "model", 0, 0, SR, "request: one process serves stock and ablated requests, selected per request; unset: the ARCANE_ABLATE file applies to every request"},
+  {"ARCANE_COMPACT_STATE", K::kLayout, "1", "runtime", 0, 20, SR, "1: compact sequence storage"},
+  {"ARCANE_DEBUG_NONFINITE", K::kBuild, "unset", "runtime", 116, 0, N, "compile-time mask (debug build): 1 non-finite probes, 2 NaN poison of scratch, 4 inject probe, 8 FLIP control, 16 NaN poison of the KV tail"},
+  {"ARCANE_DECODE_RING", K::kExactSpeed, "front", "exl3", 0, 20, SR, "decode ring order: 0 off, 1 on"},
+  {"ARCANE_DRAFT_CHAIN", K::kExactSpeed, "hc8,lead", "runtime", 0, 20, SR, "MTP draft calls (draft_chain_switch.h): a comma list of hc8 (int8 HC for the MTP sites), lead (the next round's first MTP pass runs during the server's step handling) and stop=NN (the serve greedy chain's prior before a call is NN/100, default 0.75); drafts only, the verify pass keeps the output"},
+  {"ARCANE_DRAFT_HEAD", K::kExactSpeed, "q2", "runtime", 0, 20, SR, "MTP draft head (draft_quant.h): exl3 (default) the EXL3 block head; q4 or q2 a 4- or 2-bit copy of its rows for coarse logits, the 8 best 128-token blocks recomputed from the EXL3 tiles; drafts only, the verify pass keeps the output"},
+  {"ARCANE_DRAFT_REGROUP", K::kExactSpeed, "1", "serve", 0, 20, SR, "local Halo-Management: 1 (default) packed passes hand out spare draft rows in equal shares and regroup them after the first draft, so only a history copy that agrees with the MTP takes rows first; 0 the upstream want-first caps; drafts only, the verify pass keeps the output"},
+  {"ARCANE_EXACT", K::kNumerics, "0", "runtime", 0, 0, SR, "master switch: 1 is option A, bitwise to the baseline"},
+  {"ARCANE_EXACT_RESUME", K::kExactSpeed, "1", "serve", 562, 20, SR, "1: a longer prompt resumes a slot checkpoint only where its prefill is the cold one: at a multiple of 4 rows with more than 8 new rows (costs at most 20 extra prefill rows, one small launch and one Pre save per prompt)"},
+  {"ARCANE_FUSE", K::kExactSpeed, "tuned", "runtime", 0, 20, SR, "row policy fuse level 0..3"},
+  {"ARCANE_GDN_STATE_BF16", K::kNumerics, "off", "layers", 0, 0, SR, "1: store GDN recurrent state in BF16 in DRAM while keeping 100% FP32 arithmetic in registers (-113.25 MB/stream R+W; layers/gdn_state_bf16.h); off by default and under ARCANE_EXACT=1"},
+  {"ARCANE_GDN_VERIFY", K::kExactSpeed, "0", "layers", 0, 20, SR, "GDN verify core in one launch (gdn_verify.h): N = 1..8 runs GdnVerifyKernel for forwards and packed passes of N or more rows, 0 (default) GdnKernel; bitwise equal"},
+  {"ARCANE_GDN_VSCAN_MUTANT", K::kBuild, "unset", "layers", 69, 0, N, "compile-time macro (bench/gdn_vscan.hip mutant: other conv tap order)"},
+  {"ARCANE_HALO_EXTEND_TAIL", K::kExactSpeed, "on", "serve", 0, 20, SR, "local (Halo-Management): 0 turns off the kept states of tail extension jobs (server/tool_tail.py; batched_serve.h Keep): the state of the history as the next request renders it stays in its slot, and is copied to the host or the disk when another session takes the slot; which states a turn can resume from, never the bytes of a state"},
+  {"ARCANE_HALO_FUSE", K::kExactSpeed, "on", "runtime", 0, 20, SR, "local (Halo-Management) bitwise launch and host-sync reductions of decode, verify and MTP passes (layers/halo_fuse.h): on (default) every bit, off none, or a mask: 1 MoE route+unique, 2 MoE combine+ablation write, 4 HC dots+mix, 8 BF16 fc_hidden read once, 16 one host wait per pass, 32 MTP lookahead start, 64 attention ablation write inside the next HC read (needs 4); bitwise equal"},
+  {"ARCANE_HALO_LONG_MTP", K::kExactSpeed, "on", "runtime", 0, 20, SR, "local (Halo-Management) long-context MTP drafting (layers/halo_long_mtp.h): on (default) every bit, off none, or a mask: 1 merged launches with the full MTP window, 2 bulk warm-up from 128 pairs, 4 MTP history across turns and slot checkpoints, 8 one-pass QSA block selection for decode rows above 32K (bit-equal), 16 no Q projection in the bulk warm-up; drafts only, the verify pass keeps the output"},
+  {"ARCANE_HALO_MTP_LAST_MOE", K::kExactSpeed, "on", "runtime", 0, 20, SR, "local (Halo-Management): 0 turns off the last-row MoE of grouped MTP passes (MtpSpans with every span scored runs the MoE half on each span's last row only, as Mtp's MtpLastRowMoe); drafts only, the verify pass keeps the output"},
+  {"ARCANE_HALO_PACKED_LEAD", K::kExactSpeed, "on", "serve", 0, 20, SR, "local (Halo-Management): 0 turns off the packed lead (the next ProposeAll's grouped catch-up MTP pass launches at the end of a packed verify step, without a host wait, and is taken only when every chain state matches); drafts only, the verify pass keeps the output"},
+  {"ARCANE_HALO_STATE_MTP_ROWS", K::kExactSpeed, "0", "serve", 0, 20, SR, "local (Halo-Management): the MTP rows that the disk state identity names (0: the slot's own), so a move to --mtp-window 0 keeps the state directory of a bounded window; copy the directory first, an engine with the smaller MTP cache refuses the new states"},
+  {"ARCANE_HC_MIX_HI", K::kNumerics, "1", "layers", 0, 0, SR, "1 (default with the WMMA HC read): the HC mix of bulk prefill and of the WMMA HC read uses the fp16 high half of t only, and one VALU read keeps both halves, the final HC of the last row of each predicting bulk prefill chunk (HcReadR in prefill_engine.inc) (a quality change: bulk prefill one WMMA chain per output, the WMMA read a zero low half); 0: both halves (the rollback; ARCANE_EXACT=1 gives it too); unset with ARCANE_HC_WMMA=0 is 0, and 1 with it stops the start"},
+  {"ARCANE_HC_WMMA", K::kNumerics, "2", "layers", 0, 0, SR, "2 (default): WMMA with int8 HC weights (hc_int8.h, a quality change; ARCANE_EXACT=1 gives 1); 1: WMMA with fp16 HC weights; 0: VALU HC kernels"},
+  {"ARCANE_INTERLEAVE_CHECK", K::kDiagnostic, "unset", "runtime", 0, 0, N, "appends verified rows' token IDs and prompt hashes to a file"},
+  {"ARCANE_LAZY_SHADOW", K::kDiagnostic, "off", "serve", 578, 0, S, "1: a lazy direct spill also keeps the eager copy of its device rows, compares each piece that the disk writer reads, and refuses the write on a difference (memory use as before the lazy spill; soak correctness check)"},
+  {"ARCANE_LOOKAHEAD", K::kExactSpeed, "tuned", "runtime", 0, 20, SR, "row policy prefetch blocks 0..8"},
+  {"ARCANE_LOOKAHEAD_MIB", K::kExactSpeed, "tuned", "runtime", 0, 20, SR, "row policy prefetch MiB 1..32"},
+  {"ARCANE_LOOP_ADAPTER", K::kProfile, "unset", "model", 0, 0, SR, "looped recurrent-depth adapter: PATH[,mode=request|all][,passes=2..8][,omega=F] (read only)"},
+  {"ARCANE_MOE_B128", K::kExactSpeed, "12", "layers", 539, 20, SR, "decode expert body (moe_b128_switch.h): 12 grid-capped stream grid (default since moe-r35b; D5, 6 waves per SIMD, at most 50 blocks for passes of 2..8 rows, shared downs last, mid loads first, late claim, holds the lookahead helper between its ramp and its tail), 3 stream grid of t28 (moe_sg.h; 12 and 3 serve the verify and packed passes of 2..16 rows; R 1 keeps MoeStageKernel), 0 the v0 MoeFusedKernel (rollback), 1 b64 loads (B64), 2 b128 loads (Q4, 20-block items at R > 1); K4 routed and K6 shared experts only, else the v0 body"},
+  {"ARCANE_MOE_WINDOW_PROBE", K::kBuild, "1", "exl3", 0, 0, N, "compile-time macro (moe_window_policy.h)"},
+  {"ARCANE_MTP_SIDECAR", K::kExactSpeed, "unset", "model", 0, 20, SR, "tuned MTP draft head file (read only; drafts only)"},
+  {"ARCANE_PACKED_ROWS", K::kExactSpeed, "16", "serve", 0, 20, SR, "packed verify rows: unset 16 from 4 decoders, else 8; 8..16 fixed"},
+  {"ARCANE_PERSISTENT_GDN", K::kNumerics, "off", "layers", 0, 0, SR, "1: persistent GDN kernel"},
+  {"ARCANE_PERSISTENT_GDN_PREFETCH", K::kBuild, "1", "layers", 0, 0, N, "compile-time macro"},
+  {"ARCANE_PERSISTENT_GDN_SERIAL", K::kBuild, "1", "layers", 0, 0, N, "compile-time macro"},
+  {"ARCANE_PERSISTENT_HC_PIPE", K::kBuild, "2", "layers", 0, 0, N, "compile-time macro"},
+  {"ARCANE_PFBENCH_PASSES", K::kDiagnostic, "2", "cli", 0, 0, N, "pfbench timing passes"},
+  {"ARCANE_PF_EXACT_SPLIT", K::kNumerics, "off", "layers", 0, 0, SR, "1: prefill split numerics A/B"},
+  {"ARCANE_PF_GDN_EAGER", K::kNumerics, "off", "layers", 0, 0, SR, "1: prefill GDN eager scan"},
+  {"ARCANE_PF_GDN_MICRO", K::kNumerics, "off", "layers", 0, 0, SR, "1: prefill GDN micro kernel"},
+  {"ARCANE_PF_HC_FUSED", K::kNumerics, "off", "layers", 0, 0, SR, "1: prefill HC dots kernel"},
+  {"ARCANE_PF_LAUNCH_ROWS", K::kExactSpeed, "16384+128", "runtime", 24, 20, SR, "prefill rows per bulk launch, \"L+T\" joins a cold tail of up to T rows (16384: no join; 4096: one grid chunk, the off value; stage arena 4,656 MiB at 16384+128, 2,346 MiB at 8192+128, 9,240 MiB at 32768, and the join a cut buffer from the cache budget)"},
+  {"ARCANE_PF_MOE_RM6_ROWS", K::kExactSpeed, "auto", "exl3", 0, 20, SR, "fewest chunk rows of the RM6 prefill MoE shape (PrefillTiles::Moe): auto 1024 on both targets (640 measured no gain on Qwen4, 2026-12-06), was 1024 otherwise; N rows; off or 0 RM2 at every size; RM changes only how many 16-row tiles an item holds, bitwise equal; ARCANE_PF_TILES overrides it (local F4)"},
+  {"ARCANE_PF_MOE_TILE_ROWS", K::kExactSpeed, "auto", "layers", 0, 20, SR, "fewest launch rows of the 192-row MoE tile/PC kernels (prefill_moe_kset.h): auto 8192 on both targets (4096 measured no gain on Qwen4, 2026-12-06; was 4096 for 128 rows per expert), 8192 otherwise; N rows; off or 0 never (the pair path); bitwise equal to the pair path (local F3)"},
+  {"ARCANE_PF_OUT", K::kDiagnostic, "unset", "cli", 0, 0, R, "pfbench output path (writes a file)"},
+  {"ARCANE_PF_PAD_H", K::kLayout, "1", "runtime", 0, 20, SR, "0: tight prefill H storage"},
+  {"ARCANE_PF_PLAN_POOL", K::kExactSpeed, "256", "runtime", 0, 20, SR, "prefill plan sets (prefill_plan_pool.h): N (default 256) cached sets whose arrays share one pooled device slab, one upload per set, eviction without a device drain or hipFree; 0 the old per-array hipMalloc/hipMemcpy/hipFree and 16 sets; same array bytes (local F5)"},
+  {"ARCANE_PF_PRUNE", K::kExactSpeed, "on", "runtime", 0, 20, SR, "0: no last-layer row pruning"},
+  {"ARCANE_PF_QSA_ROWS", K::kNumerics, "off", "layers", 0, 0, SR, "1: prefill QSA rows per part"},
+  {"ARCANE_PF_QSA_SCORE_MODE", K::kBuild, "1", "layers", 0, 0, N, "compile-time macro (prefill_qsa_select.h)"},
+  {"ARCANE_PF_TILES", K::kExactSpeed, "auto", "exl3", 0, 20, SR, "prefill GEMM tiles: six integers"},
+  {"ARCANE_PLE_BF16", K::kProfile, "unset", "model", 129, 24, SR, "BF16 n-gram table of the original weights (file, read only; needs ARCANE_PLE_HOST=1)"},
+  {"ARCANE_PLE_FETCH", K::kExactSpeed, "1", "model", 0, 20, SR, "PLE host gather reads (needs ARCANE_PLE_HOST=1): 1 hints every page of a gather in blocks of 64 rows with 2 blocks in flight per part (a plain gather hints a page once, so a hinted page that the kernel evicted is read by one synchronous fault at a time); 2 also splits gathers of 160 rows or more over the 16 gather parts; same bytes"},
+  {"ARCANE_PLE_HOST", K::kLayout, "1", "model", 0, 20, SR, "1: PLE table on the host (the long profiles set it)"},
+  {"ARCANE_PLE_TRACE", K::kDiagnostic, "off", "model", 0, 0, SR, "PLE host gather timings on stderr"},
+  {"ARCANE_PROFILE", K::kDiagnostic, "off", "cli", 0, 0, SR, "stage timings on stderr"},
+  {"ARCANE_QSA_CAPTURE_AT", K::kDiagnostic, "unset", "layers", 0, 0, R, "QSA capture: writes attention tensors to files"},
+  {"ARCANE_QSA_CAPTURE_DIR", K::kDiagnostic, "unset", "layers", 0, 0, R, "QSA capture: writes attention tensors to files"},
+  {"ARCANE_QSA_CAPTURE_INDEX_ONLY", K::kDiagnostic, "unset", "layers", 0, 0, R, "QSA capture: writes attention tensors to files"},
+  {"ARCANE_QSA_POOL_TILED", K::kBuild, "1", "layers", 0, 0, N, "compile-time macro (ops.h)"},
+  {"ARCANE_QSA_PREFETCH", K::kBuild, "64", "layers", 0, 0, N, "compile-time macro (qsa_long.h)"},
+  {"ARCANE_QSA_SPLITS", K::kBuild, "32", "layers", 0, 0, N, "compile-time macro (qsa_long.h)"},
+  {"ARCANE_QSA_TRACE", K::kBuild, "unset", "layers", 0, 0, N, "compile-time macro (trace build)"},
+  {"ARCANE_ROPE_MODE", K::kProfile, "plain", "runtime", 606, 0, SR, "RoPE mode (rope_mode.h): plain (default, native 262,144); yarn:2 or yarn:4 TEST ONLY, every sequence YaRN from token 0, context cap 524,288 or 1,048,576, no --state-dir; auto:2 or auto:4 sequences start plain and the host sets YaRN per request"},
+  {"ARCANE_ROUTE_DUMP", K::kDiagnostic, "unset", "runtime", 0, 0, N, "appends every MoE routing record to a file"},
+  {"ARCANE_SERVE_PROFILE", K::kDiagnostic, "0", "serve", 0, 0, S, "packed-pass timings on stderr every N passes"},
+  {"ARCANE_SPEC_SPAN", K::kExactSpeed, "8", "serve", 0, 20, SR, "rows of one single-session verify span: 8 (default) the trunk limit, 9..13 a longer span (draft depth up to N - 1 for requests at spec 7); bitwise equal"},
+  {"ARCANE_SPEC_STATS", K::kDiagnostic, "off", "serve", 0, 0, S, "draft counts on stderr"},
+  {"ARCANE_STATE_CACHE", K::kExactSpeed, "tuned", "runtime", 0, 20, SR, "row policy state cache 0..6"},
+  {"ARCANE_STATIC_CACHE", K::kExactSpeed, "tuned", "runtime", 0, 20, SR, "row policy static cache 0..4"},
+  {"ARCANE_TUNE_ROWS", K::kExactSpeed, "1", "runtime", 0, 20, SR, "0: untuned row policy"},
+  {"ARCANE_TWIN", K::kExactSpeed, "1", "serve", 0, 20, SR, "1 (needs ARCANE_EXACT_RESUME=1): twin prompts: the first prefill command of a cold request copies the End or Pre point of another slot's prompt that it resumes exactly (a cold state, PointFits), device to device, and prefills only the rest; 4 identical new prompts then prefill once"},
+  {"ARCANE_VERIFY_QSA_CHECK", K::kDiagnostic, "off", "serve", 0, 0, S, "kill check counts; synchronizes"},
+  {"ARCANE_WARMUP", K::kExactSpeed, "on", "runtime", 0, 20, SR, "0: no startup buffer warm-up"},
+};
+}  // namespace switch_table
+using switch_table::kSwitches;
+
+// Variables that the engine reads but does not own (the ROCm runtime and the
+// state disk root). Sorted by name.
+inline constexpr const char* kExternalVariables[] = {
+    "GPU_PINNED_MIN_XFER_SIZE", "HOME", "HSA_USERPTR_FOR_PAGED_MEM", "HSA_USE_SVM",
+};
+
+namespace switch_detail {
+constexpr int Compare(const char* a, const char* b) {
+  while (*a && *a == *b) ++a, ++b;
+  return (unsigned char)*a - (unsigned char)*b;
+}
+constexpr bool Sorted() {
+  for (std::size_t i = 1; i < sizeof(kSwitches) / sizeof(kSwitches[0]); ++i)
+    if (Compare(kSwitches[i - 1].name, kSwitches[i].name) >= 0) return false;
+  for (std::size_t i = 1; i < sizeof(kExternalVariables) / sizeof(kExternalVariables[0]); ++i)
+    if (Compare(kExternalVariables[i - 1], kExternalVariables[i]) >= 0) return false;
+  return true;
+}
+// A build macro is not an environment variable, so it is not readable.
+constexpr bool Readable(const char* name) {
+  for (const SwitchInfo& s : kSwitches)
+    if (Compare(s.name, name) == 0) return s.kind != SwitchKind::kBuild;
+  for (const char* v : kExternalVariables)
+    if (Compare(v, name) == 0) return true;
+  return false;
+}
+// Not constexpr: a call during constant evaluation stops the build.
+inline void UnregisteredSwitch() {}
+}  // namespace switch_detail
+static_assert(switch_detail::Sorted(), "keep kSwitches and kExternalVariables sorted and unique");
+
+// A registered switch name. The constructor runs at compile time, so a name
+// outside the registry does not build.
+class SwitchName {
+ public:
+  consteval SwitchName(const char* name) : text_(name) {
+    if (!switch_detail::Readable(name)) switch_detail::UnregisteredSwitch();
+  }
+  // C++ tests only: a fixture name outside the registry. engine/ and kernels/
+  // never use it (tests/test_switch_registry.py).
+  static constexpr SwitchName Unchecked(const char* name) { return SwitchName(name, 0); }
+  constexpr const char* text() const { return text_; }
+
+ private:
+  constexpr SwitchName(const char* name, int) : text_(name) {}
+  const char* text_;
+};
+
+// The environment text of a switch, or null when it is unset. Every parser
+// starts here; this is the engine's only getenv.
+inline const char* SwitchText(SwitchName name) { return std::getenv(name.text()); }
+
+// The text of a registry row, for code that walks the table (ValidateNumericsSwitches).
+inline const char* SwitchText(const SwitchInfo& info) { return std::getenv(info.name); }
+
+// The whole environment, for the state disk settings record.
+inline char** SwitchEnvironment() { return ::environ; }
+}  // namespace arcane

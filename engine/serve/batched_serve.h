@@ -1,0 +1,2476 @@
+// Opt-in protocol. Each command completes before the frontend sends another command.
+#pragma once
+#include "batch_session.h"
+#include "batched_serve_protocol.h"
+#include "batched_serve_settings.h"
+#include "serve_line.h"
+#include "batch_conversation_cache.h"
+#include "batch_state_disk.h"
+#include "batch_mtp_history.h"
+#include "slot_base.h"
+#include "draft_tally.h"
+#include "extend_tail.h"
+#include "handover_spill.h"
+#include "state_stop.h"
+#include <atomic>
+#include <csignal>
+#include <cstring>
+#include "../runtime/draft_accept.h"
+#include "../runtime/draft_policy.h"
+#include "../runtime/draft_stop.h"
+#include "../runtime/draft_value.h"
+#include "../runtime/prefill_rows.h"
+#include "../switches.h"
+#include "../runtime/constraint_vocab.h"
+#include <numeric>
+#include <tuple>
+
+inline void PrintBatchEvent(const arcane::BatchEvent& event) {
+  const auto id = static_cast<unsigned long long>(event.request_id);
+  const auto generation = static_cast<unsigned long long>(event.slot_generation);
+  if (event.error) {
+    // Only this request ends; the session continues (an image file failed its check after the open).
+    std::printf("{\"event\":\"error\",\"request_id\":%llu,\"slot_generation\":%llu,\"error\":%s,\"recoverable\":true}\n",
+                id, generation, JsonQuote(*event.error).c_str());
+  } else if (event.token) {
+    std::string scores;  // only a scoring request adds this field, so other token lines stay byte-identical
+    for (size_t i = 0; i < event.logprobs.size(); ++i) {
+      char value[32];
+      std::snprintf(value, sizeof value, "%.9g", double(event.logprobs[i].logprob));
+      scores += (i ? "," : ",\"logprobs\":[") + ("[" + std::to_string(event.logprobs[i].id) + "," + value + "]");
+    }
+    if (!scores.empty()) scores += "]";
+    std::printf("{\"event\":\"token\",\"request_id\":%llu,\"slot_generation\":%llu,\"id\":%d%s%s}\n",
+                id, generation, *event.token, arcane::BatchStepDraftFields(event).c_str(), scores.c_str());
+  } else if (event.done) {
+    std::printf("{\"event\":\"done\",\"request_id\":%llu,\"slot_generation\":%llu,"
+                "\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"finish_reason\":\"%s\","
+                "\"prefill_seconds\":%.9f,\"decode_seconds\":%.9f,\"cache_hit\":%s,\"cached_tokens\":%zu,"
+                "\"prefill_tokens\":%zu,\"cache_bytes\":%zu,\"restore_seconds\":%.9f,\"capture_seconds\":%.9f,"
+                "\"slot_context\":%d%s%s%s%s%s}\n",
+                id, generation, event.prompt_tokens, event.completion_tokens, event.stopped ? "stop" : "length",
+                event.prefill_seconds, event.decode_seconds, event.cached_tokens ? "true" : "false",
+                event.cached_tokens, event.prompt_tokens - event.cached_tokens, event.cache_bytes,
+                event.restore_seconds, event.capture_seconds, event.slot_context,
+                !event.cached_tokens ? "" : event.cache_tail ? ",\"cache_class\":\"replay\",\"session_replay\":true"
+                : event.cache_shared ? ",\"cache_class\":\"shared\"" : ",\"cache_class\":\"session\"",
+                event.cached_tokens && event.cache_tail ? (",\"replay_rows\":" + std::to_string(event.tail_replay)).c_str() : "",
+                arcane::BatchCacheFields(event).c_str(),
+                (arcane::BatchDraftFields(event) + arcane::BatchConstraintFields(event)).c_str(),
+                arcane::BatchRopeFields(event).c_str());
+  } else {
+    // Only image requests add the slice count, so text opened lines stay byte-identical.
+    std::printf("{\"event\":\"opened\",\"request_id\":%llu,\"slot_generation\":%llu,\"slot_context\":%d,"
+                "\"cached_tokens\":%zu%s}\n", id, generation, event.slot_context, event.cached_tokens,
+                event.vision_slices ? (",\"vision_slices\":" + std::to_string(*event.vision_slices)).c_str() : "");
+  }
+}
+
+// The MTP side of full-window snapshots (BatchSpecDecoder). For each slot: its MTP
+// pair buffers, and the MTP history that the slot's MTP cache and carry hold (batch_mtp_history.h).
+struct BatchMtpSlots {
+  // The floats of one slot's carry (Carry): one trunk stack row. A checkpoint's carry tail copies this many.
+  static constexpr size_t kCarryFloats = size_t(kWide);
+  virtual ~BatchMtpSlots() = default;
+  virtual float* Stacks(int slot) = 0;
+  virtual float* Carry(int slot) = 0;
+  // A host restore or a checkpoint wrote the slot. `held`: the MTP history that the restore wrote (none: target only).
+  virtual void Restored(int slot, std::optional<arcane::MtpHeld> held) = 0;
+  // The prefilling request on `slot` after prompt row `cursor`: its MTP history, when it is the whole prefix.
+  virtual std::optional<arcane::MtpHeld> Live(int slot, size_t cursor) const = 0;
+  // The finished request on `slot` keeps a tail of `logical` rows: its pending pairs go through the MTP up to the
+  // tail, and the slot then holds the returned MTP history (none: the request did not warm the whole prefix).
+  virtual std::optional<arcane::MtpHeld> Settle(int slot, size_t logical) = 0;
+};
+
+// One worker-owned LRU for every slot. Snapshots hold target state; from a full-window request (mtp_prefix 0) they
+// also hold the MTP rows of the whole prefix, so a full-window hit continues the MTP warm-up.
+class BatchPrefixCache {
+ public:
+  // a direct spill leaves the tail's full blocks on the device when they cover at least this many bytes; the
+  // disk writer's staging (io_threads x one 8 MiB chunk) is the host memory beyond the rest of the state.
+  static constexpr size_t kLazyMinBytes = size_t(64) << 20, kLazyStagingBytes = size_t(64) << 20;
+  using Entry = arcane::BatchConversationCache<ConversationSnapshot>::Entry;
+  // `streams`: sessions that run at once, each with one protected resume point.
+  // `checkpoints`: in-slot resume points (slot_checkpoints.h). Their device bytes come out of the cache budget, so
+  // the admitted memory does not change; a budget under twice their size turns them off.
+  // Re-send fix A: each buffer also holds the MTP carry, and the logits rows of the End points come out of the same
+  // budget.
+  BatchPrefixCache(Engine& engine, size_t budget, bool session_replay = false, int streams = kMaxRows,
+                   bool slot_resume = true, bool checkpoints = false,
+                   uint64_t host_reserve = arcane::kDefaultHostReserve,
+                   std::optional<arcane::StateDiskOptions> disk = std::nullopt, bool probation = true,
+                   int idle_minutes = 30)
+      : engine_(engine), session_replay_(session_replay), slot_resume_(slot_resume),
+        checkpoint_bytes_(session_replay && checkpoints ? CheckpointBytes(engine, streams, budget) : 0),
+        cut_bytes_(CutBytes(engine, budget - checkpoint_bytes_)),
+        cache_(budget - checkpoint_bytes_ - cut_bytes_, {}, size_t(std::max(streams, 1)), host_reserve, probation, 60.0 * idle_minutes),
+        rows_(engine.PrefillRows() > 0 ? engine.PrefillRows() : kMaxRows),
+        // The snapshot format carries request stacks. spec=0 never reads them, so one zeroed pair serves all slots.
+        stk_(Zeros<float>(size_t(kMaxRows + 1) * kWide)), carry_(Zeros<float>(kWide)) {
+    // Admission reserved the whole budget, so evicted snapshot chunks stay pinned for the next save, up to the cache's
+    // own budget in all (the slot checkpoints are separate device memory).
+    arcane::SnapshotChunkPool::Instance().SetPinnedLimit(cache_.Budget());
+    std::fprintf(stderr, "conversation cache: %zu bytes budget, host reserve %llu MiB\n", budget,
+                 static_cast<unsigned long long>(host_reserve >> 20));
+    if (disk && session_replay_) OpenDisk(std::move(*disk), host_reserve);
+    // Local (Halo-Management): 0 turns off the kept states of tail extension jobs (Keep); default on.
+    const char* extend = arcane::SwitchText("ARCANE_HALO_EXTEND_TAIL");
+    counters_.extend.on = session_replay_ && slot_resume_ && !(extend && std::string(extend) == "0");
+    // x4-tail: one cut buffer for the server (a joined launch uses it, and the worker saves it before the next one).
+    if (cut_bytes_) {
+      cut_ = std::make_unique<SlotCheckpointIO::Buffer>(cut_bytes_);
+      std::fprintf(stderr, "prefill cut buffer: %zu bytes from the cache budget\n", cut_bytes_);
+    }
+    if (!checkpoint_bytes_) return;
+    const size_t each = BufferBytes(engine);
+    for (int index = 0; index < streams * arcane::kSlotCheckpoints; ++index)
+      buffers_.push_back(std::make_unique<SlotCheckpointIO::Buffer>(each, kCarryBytes));
+    std::fprintf(stderr, "slot checkpoints: %d per slot, %zu bytes each, %zu bytes from the cache budget\n",
+                 arcane::kSlotCheckpoints, each, checkpoint_bytes_);
+    std::fprintf(stderr, "slot checkpoints: end outputs, %zu bytes of logits rows in that budget\n", LogitsBytes(streams));
+    // slot frontiers are on with the checkpoints and slot resume (Hooks); the host live count follows them.
+    cache_.SetSlotFrontiers(session_replay_ && slot_resume_);
+  }
+  arcane::BatchCacheHooks Hooks() {
+    arcane::BatchCacheHooks hooks{[this](const arcane::ServeRequest& r) { return Restore(r); },
+                                    [this](const arcane::ServeRequest& r, size_t cursor) { Capture(r, cursor); },
+                                    [this] { return cache_.Bytes(); }};
+    hooks.next_capture = [this](const arcane::ServeRequest& r, size_t cursor) { return NextCapture(r, cursor); };
+    if (cut_) {
+      // A full-window request saves its MTP rows with a host frontier; the cut buffer holds target state only.
+      hooks.cut_ready = [this](const arcane::ServeRequest& r) { return r.cache_control != "bypass" && !MtpHistory(r); };
+      hooks.cut_prepare = [this](size_t position, size_t window_start) { return CutPrepare(position, window_start); };
+      hooks.cut_capture = [this](const arcane::ServeRequest& r, size_t position) { Capture(r, position, cut_.get()); };
+    }
+    hooks.status = [this] {
+      auto status = cache_.Status();
+      status.host_available = arcane::AvailableHostMemory();
+      status.pinned_bytes = arcane::SnapshotChunkPool::Instance().PinnedBytes();
+      status.counters = counters_;
+      return status;
+    };
+    hooks.slot_served = [this](size_t tokens) { counters_.Count(arcane::BatchCacheTier::Slot, tokens); };
+    if (session_replay_) {
+      hooks.tail = [this](const arcane::ServeRequest& r, std::span<const int> generated, int replay,
+                          arcane::BatchTailSource source) {
+        return Tail(r, generated, replay, source);
+      };
+      hooks.expect = [this](const arcane::ServeRequest& r, int slot, size_t rows) { Expect(r, slot, rows); };
+    }
+    if (session_replay_ && slot_resume_) {
+      hooks.resume = [this](const arcane::ServeRequest& r, arcane::BatchResident resident) {
+        return Resume(r, resident);
+      };
+      hooks.release = [this](int slot, bool resumed) { Release(slot, resumed); };
+      hooks.overwrite = [this](int slot) { LazyEnd(slot); };
+    }
+    hooks.key = [](const arcane::ServeRequest& r, std::span<const int> tokens) { return Key(r, tokens); };
+    if (disk_)
+      hooks.stage = [this](const arcane::ServeRequest& r, size_t floor, const arcane::BatchStageQueue& queue) {
+        return Stage(r, floor, queue);
+      };
+    hooks.hold = [this](const arcane::ServeRequest* r) {
+      if (!r || r->cache_control != "auto" || r->ids.size() < 2) cache_.Hold({});
+      else cache_.Hold(Key(*r, r->ids));
+      if (r) Replaces(*r);
+    };
+    hooks.request = [this](uint64_t id) { request_ = id; };
+    // The miss ledger (start plan B1a): the nearest host, lost and disk states of the prompt before its open, and the
+    // writer wait of the open's release or handover. Counters only; no decision of the cache changes.
+    hooks.ledger = [this](const arcane::ServeRequest& r) -> arcane::LedgerTiers {
+      if (r.cache_control != "auto" || r.ids.size() < 2) return {};
+      const auto key = Key(r, r.ids);
+      return disk_ ? disk_->Ledger(cache_, Query(r, key)) : cache_.LedgerOf(key, Policy(r.tenant));
+    };
+    hooks.drained = [this] {
+      const double seconds = drained_;
+      drained_ = -1;
+      return seconds;
+    };
+    // slots_durable: the disk index holds this full key. One probe for each key until the disk changes (DurableMemo).
+    hooks.durable = [this](int, std::span<const int> key, const arcane::StateTenant& tenant) {
+      if (!disk_) return false;
+      const auto stats = disk_->Disk().Stats();
+      return durable_.Held(key, tenant, stats.written + stats.lazy_written, stats.evicted + stats.pruned + stats.failed,
+                           [&] { return disk_->Disk().Present(key, Policy(tenant), disk_->Compact()); });
+    };
+    if (!buffers_.empty()) {
+      hooks.checkpoint_save = [this](int slot, int index) {
+        SlotCheckpointIO::Save(engine_.ActiveSequence(), Buffer(slot, index));
+        // Fix A: the slot's MTP carry (the last prompt row's trunk stack at a prompt end); a point keeps it only
+        // when its request warmed it (PromptOutputs::carry).
+        if (mtp_) CopyCarry(Buffer(slot, index), slot, true);
+      };
+      if (cut_) hooks.cut_save = [this](int slot, int index) { CutSave(Buffer(slot, index)); };
+      hooks.checkpoint_load = [this](int slot, int index, const arcane::SlotCheckpoint& point) {
+        // A checkpoint holds target state only: a speculative request warms its MTP rows again.
+        if (mtp_) mtp_->Restored(slot, std::nullopt);
+        // A Frontier resume is a host frontier hit: a whole pool block and prefill chunk, no pending rows (LOW-2).
+        if (point.kind == arcane::CheckpointKind::Frontier && !arcane::SlotFrontierGrid(point.hist.size(), rows_, point.replay))
+          throw std::logic_error("slot frontier resume needs a grid point with no pending rows");
+        // the restore writes the pool block of the point on the null stream, and the lazy disk reads use their own
+        // stream: they end first, for the rows from the point's settled length up.
+        LazyLimit(slot, point.hist.size() > size_t(std::max(point.replay, 0)) ? point.hist.size() - size_t(std::max(point.replay, 0)) : 0);
+        SlotCheckpointIO::Restore(engine_.ActiveSequence(), Buffer(slot, index), point);
+        if (mtp_ && point.outputs && point.outputs->carry) CopyCarry(Buffer(slot, index), slot, false);
+        bases_.Limit(slot, point.hist.size(), point.replay);  // an earlier change
+        // A Frontier hit copies nothing from the host: it keeps the session live. The point's key marks
+        // what a host hit at the point would mark, and the session's shorter entries (LOW-4: no prompt key here).
+        if (point.kind == arcane::CheckpointKind::Frontier) cache_.Touch(point.key, Policy(point.tenant));
+        std::fprintf(stderr, "slot_checkpoint resume tokens=%zu replay=%d\n", point.hist.size(), point.replay);
+      };
+      hooks.point_copy = [this](const arcane::ServeRequest& r, int from, int index, const arcane::SlotCheckpoint& point) {
+        return PointCopy(r, from, index, point);
+      };
+      hooks.header_copied = [](int slot, int from, size_t tokens) {
+        std::fprintf(stderr, "slot_checkpoint header_copy tokens=%zu slot=%d from=%d\n", tokens, slot, from);
+      };
+      hooks.twin_copied = [this](int slot, int from, size_t tokens, arcane::CheckpointKind kind) {
+        std::fprintf(stderr, "slot_checkpoint twin_copy tokens=%zu slot=%d from=%d kind=%s request=%llu\n", tokens, slot, from,
+                     arcane::CheckpointKindWord(kind), static_cast<unsigned long long>(request_));
+      };
+      hooks.peek = [this](const arcane::ServeRequest& r) { return std::max(Peek(r), DiskPeek(r)); };
+      // The effect lines of re-send fix A and fix B (the re-send proof reads them).
+      hooks.end_resumed = [this](int slot, size_t tokens) {
+        std::fprintf(stderr, "slot_checkpoint end_resume tokens=%zu slot=%d request=%llu\n", tokens, slot,
+                     static_cast<unsigned long long>(request_));
+      };
+      hooks.pre_saved = [](int slot, size_t tokens) {
+        std::fprintf(stderr, "slot_checkpoint pre_end tokens=%zu slot=%d\n", tokens, slot);
+      };
+      hooks.header_saved = [](int slot, size_t tokens) {
+        std::fprintf(stderr, "slot_checkpoint header tokens=%zu slot=%d\n", tokens, slot);
+      };
+      hooks.diverged = [](size_t prompt, size_t restored, size_t tail, size_t common) {
+        std::fputs(arcane::SessionReplayDivergenceLine(prompt, restored, {tail, common, prompt <= tail}).c_str(), stderr);
+      };
+      // slot frontiers, with slot resume.
+      if (session_replay_ && slot_resume_) {
+        hooks.frontier = [this](const arcane::ServeRequest& r, size_t cursor,
+                                const std::function<bool(const arcane::SlotFrontier&)>& keep) {
+          return KeepFrontier(r, cursor, keep);
+        };
+        hooks.frontier_fits = [this](const arcane::ServeRequest& r, const arcane::SlotCheckpoint& point) {
+          return FrontierFits(r, point);
+        };
+        hooks.handover = [this](int slot, int index, const arcane::SlotCheckpoint& point) { Handover(slot, index, point); };
+        hooks.drop = [this](int slot) { Drop(slot); };
+        // Part B (serve --state-disk-fork 1): the fork point beside a released tail.
+        if (disk_ && fork_points_) {
+          hooks.fork_floor = [this](std::span<const int> key, const arcane::StateTenant& tenant) {
+            return disk_->ForkFloor(key, Policy(tenant));
+          };
+          hooks.fork_point = [this](int slot, int index, const arcane::SlotCheckpoint& point, std::span<const int> tail) {
+            ForkPoint(slot, index, point, tail);
+          };
+        }
+        hooks.frontier_copy = [this](const arcane::ServeRequest& r, int from, int index,
+                                     const arcane::SlotCheckpoint& point) { return FrontierCopy(r, from, index, point); };
+        hooks.resume_host = [this](const arcane::ServeRequest& r, arcane::BatchResident resident) {
+          return ResumeHost(r, resident);
+        };
+      }
+    }
+    return hooks;
+  }
+  // The reserve helper pins host memory through the HIP runtime: it ends before the server does.
+  ~BatchPrefixCache() { arcane::SnapshotChunkPool::Instance().StopReserve(); }
+  // Part B (serve --state-disk-fork): fork points beside released tails. Set before Hooks().
+  void SetForkPoints(bool on) { fork_points_ = on; }
+  bool DiskOn() const { return disk_ != nullptr; }
+  bool CheckpointsOn() const { return !buffers_.empty(); }
+  // A stopping engine (stdin closed): each slot's Frontier points (`frontiers`: BatchSession::FrontierPoints)
+  // and resident tail (the sessions in use now), then the host entries from the most recently used, go to disk, so
+  // that the next start of this binary continues these sessions. The whole flush ends within `seconds`; the states
+  // not written by then stay off the disk. Runs on the device worker after the last command.
+  void FlushToDisk(double seconds, const std::vector<std::tuple<int, int, arcane::SlotCheckpoint>>& frontiers = {}) {
+    if (!disk_) return;
+    const double start = arcane::GenerationNow();
+    const auto left = [&] { return std::max(0.0, seconds - (arcane::GenerationNow() - start)); };
+    size_t slots = 0, skipped = 0, points = 0;
+    // The Frontier points first: Pi's next turn resumes from them, not from the tail (LOW-4).
+    for (const auto& [slot, index, point] : frontiers) {
+      if (left() <= 0) break;
+      engine_.SelectStream(slot);
+      SequenceState& sequence = engine_.ActiveSequence();
+      const auto state = arcane::BatchFrontierResume(point.hist.size(), point.frontier.boundary);
+      if (!disk_->Skip(point.key, Policy(point.tenant), ConversationStateIO::BytesAt(engine_, sequence, state, point.hist.size(),
+                                                                         stk_, carry_)).empty()) {
+        ++skipped;
+        continue;
+      }
+      try {
+        const auto snapshot = SlotCheckpointIO::SaveFrom(engine_, sequence, Buffer(slot, index), point, state, stk_,
+                                                         carry_, Base(slot));
+        points += disk_->FlushOne(point.key, Policy(point.tenant), false, snapshot, left());
+      } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "state_disk flush slot=%d frontier=1 result=refused reason=memory\n", slot);
+      }
+    }
+    for (int slot = 0; slot < kMaxRows && left() > 0; ++slot) {
+      const auto& held = held_.at(size_t(slot));
+      if (!held || cache_.HoldsTail(held->key, Policy(held->tenant), held->state.replay)) continue;
+      engine_.SelectStream(slot);
+      SequenceState& sequence = engine_.ActiveSequence();
+      // No device copy for a state whose file is on disk, or that the daily write budget refuses.
+      const auto [stk, carry] = Pairs(held->state, slot);
+      if (!disk_->Skip(held->key, Policy(held->tenant), ConversationStateIO::Bytes(engine_, sequence, held->state, stk, carry)).empty()) {
+        ++skipped;
+        continue;
+      }
+      try {
+        const auto snapshot = SaveSlot(sequence, held->state, stk, carry, Base(slot));
+        slots += disk_->FlushOne(held->key, Policy(held->tenant), held->guarded, snapshot, left());
+      } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "state_disk flush slot=%d result=refused reason=memory\n", slot);
+      }
+    }
+    const size_t host = left() > 0 ? disk_->FlushHost(cache_) : 0;
+    const bool drained = disk_->Drain(left());
+    const auto stats = disk_->Disk().Stats();
+    std::fprintf(stderr, "state_disk flush host=%zu slots=%zu skipped=%zu drained=%d seconds=%.3f written_bytes=%llu "
+                 "read_bytes=%llu present=%llu refused_daily=%llu day_written=%llu frontiers=%zu\n", host, slots, skipped,
+                 int(drained && disk_->Drain(0)), arcane::GenerationNow() - start,
+                 static_cast<unsigned long long>(stats.written_bytes), static_cast<unsigned long long>(stats.read_bytes),
+                 static_cast<unsigned long long>(stats.present), static_cast<unsigned long long>(stats.refused_daily),
+                 static_cast<unsigned long long>(disk_->Disk().DayWritten()), points);
+    // The miss ledger (start plan B1a): every state leaves with the process. Its record says whether its file is on
+    // disk now (a state that the flush did not write is lost by the stop), and the list goes to the side folder that
+    // the next start reads. Host work only, after the flush and outside its time limit (well under a second).
+    // One state_release line for each slot state: on disk now, or lost by the stop.
+    const auto stopped = [&](const char* kind, int slot, std::span<const int> key, const arcane::StateTenant& tenant,
+                             size_t prompt) {
+      const auto policy = Policy(tenant);
+      const uint64_t lineage = cache_.LineageOf(key, policy);
+      const bool durable = disk_->Disk().Present(key, policy, disk_->Compact());
+      cache_.NoteStop(key, policy, prompt, lineage, durable);
+      std::fputs(arcane::ReleaseLine(kind, slot, key.size(), durable ? "disk_queued" : "lost", durable ? "" : "stop", 0,
+                                       arcane::GenerationNow() - start, lineage).c_str(), stderr);
+    };
+    for (const auto& [slot, index, point] : frontiers) stopped("stop_frontier", slot, point.key, point.tenant, point.hist.size());
+    for (int slot = 0; slot < kMaxRows; ++slot)
+      if (const auto& held = held_.at(size_t(slot))) stopped("stop_tail", slot, held->key, held->tenant, held->state.length);
+    disk_->NoteStop(cache_);
+    disk_->SaveLedger(cache_);
+  }
+  // Local: the server may mark its tail extension jobs (cache_tail "extend"), and this cache keeps their states.
+  bool ExtendTails() const { return counters_.extend.on; }
+  // Set once, before the first request: full-window requests key, save and restore MTP history through it.
+  void SetMtp(BatchMtpSlots* mtp) { mtp_ = mtp; }
+
+ private:
+  // The cache key of `tokens` (a prompt, a prefix or a generated tail of `r`). Text keys equal the token IDs; pad
+  // tokens of two images must not match, so image tokens key by image digest.
+  static std::vector<int> Key(const arcane::ServeRequest& r, std::span<const int> tokens) {
+    return arcane::RequestCacheKey(r, tokens);
+  }
+  // Idle pool chunks are host memory that a save can take without the system.
+  static uint64_t HostAvailable() {
+    return arcane::AvailableHostMemory().value_or(0) + arcane::SnapshotChunkPool::Instance().IdleBytes();
+  }
+  // W1: every cache, slot and disk match takes the policy of one tenant. Each caller names its tenant source:
+  // the request (r.tenant), the held tail (held->tenant) or the slot point (point.tenant).
+  arcane::ConversationPolicy Policy(const arcane::StateTenant& tenant) const {
+    arcane::ConversationPolicy policy;
+    policy.prefill_rows = rows_;
+    policy.tenant = tenant;
+    return policy;
+  }
+  // A full-window request saves and continues MTP history (batch_mtp_history.h).
+  bool MtpHistory(const arcane::ServeRequest& r) const { return mtp_ && arcane::BatchMtpHistory(r); }
+  int Slot() const { return engine_.ActiveStream(); }
+  // Writes `snapshot` to the active slot. Full MTP history goes to the slot's pair buffers; target state keeps the
+  // shared zero pair, so those restores write the same bytes as before.
+  void RestoreSnapshot(const std::shared_ptr<const ConversationSnapshot>& restored) {
+    WriteSnapshot(*restored);
+    bases_.Hold(Slot(), restored);
+  }
+  // RestoreSnapshot without the base hold (RestoreSnapshot holds it).
+  void WriteSnapshot(const ConversationSnapshot& snapshot) {
+    const auto held = mtp_ ? arcane::MtpHeldOf(snapshot.resume) : std::nullopt;
+    const int slot = Slot();
+    LazyEnd(slot);  // this write ends the lazy reads of the slot's rows
+    if (held) ConversationStateIO::Restore(engine_, engine_.ActiveSequence(), snapshot, mtp_->Stacks(slot), mtp_->Carry(slot));
+    else ConversationStateIO::Restore(engine_, engine_.ActiveSequence(), snapshot, stk_, carry_);
+    if (mtp_) mtp_->Restored(slot, held);
+  }
+  // the lazy snapshots of a slot read its device rows when the disk writer walks them. A
+  // snapshot reads rows [0, Rows()) of the slot, which a resumed request keeps while it runs. Every write that can change
+  // those rows (a restore, a reset, a checkpoint resume below them, a frontier copy) ends the sources first: a writer
+  // that walks an ended source refuses the write ("lost"). The end waits for the one 8 MiB read in progress, so the
+  // slot is never written while a read of it runs. Used on the device worker only.
+  void LazyTrack(int slot, const std::shared_ptr<arcane::LazySource>& source) {
+    auto& list = lazy_.at(size_t(slot));
+    std::erase_if(list, [](const auto& weak) { return weak.expired(); });
+    list.push_back(source);
+  }
+  // The rows from `kept` up can change: the sources that read past `kept` end.
+  void LazyLimit(int slot, size_t kept) {
+    auto& list = lazy_.at(size_t(slot));
+    bool ended = false;
+    for (const auto& weak : list)
+      if (const auto source = weak.lock(); source && source->Rows() > kept && source->Valid()) source->Invalidate(), ended = true;
+    std::erase_if(list, [](const auto& weak) {
+      const auto source = weak.lock();
+      return !source || !source->Valid();
+    });
+    // The jobs that wait for the writer leave the queue now (review finding 7); the one in progress ends as "lost".
+    if (ended && disk_) disk_->Disk().DropLost();
+  }
+  void LazyEnd(int slot) { LazyLimit(slot, 0); }
+  SaveBase Base(int slot) const {
+    auto base = bases_.Get(slot);
+    return {std::move(base.snapshot), base.rows};
+  }
+  // A save of the active slot that shares the host chunks of `base`, the state that the slot holds. The slot
+  // then holds the save. The caller keeps `base` from the admission to the save, so the shared chunks stay.
+  std::shared_ptr<const ConversationSnapshot> SaveSlot(SequenceState& sequence, const arcane::ConversationResume& state,
+                                                       float* stk, float* carry, const SaveBase& base) {
+    auto snapshot = ConversationStateIO::Save(engine_, sequence, state, stk, carry, base);
+    bases_.Hold(Slot(), snapshot);
+    return snapshot;
+  }
+  // The admission of that save: its new host memory (its bytes less the chunks that it shares) and those chunks.
+  static arcane::SharedSave Share(SequenceState& sequence, const arcane::ConversationResume& state, size_t bytes,
+                                    const SaveBase& base) {
+    const size_t rows = ConversationStateIO::Settled(state);
+    const size_t shared = ConversationStateIO::SharedBytes(sequence, rows, base);
+    if (!shared || shared >= bytes) return {};
+    return {bytes - shared, ConversationStateIO::SharedOwners(sequence, rows, base)};
+  }
+  // The bytes that the save shares instead of a copy (the serve log's shared_bytes).
+  static size_t SharedOf(const arcane::SharedSave& share, size_t bytes) {
+    return share.host_bytes ? bytes - share.host_bytes : 0;
+  }
+  // The pair buffers that a save of `state` reads.
+  std::pair<float*, float*> Pairs(const arcane::ConversationResume& state, int slot) const {
+    if (mtp_ && arcane::MtpResumeHeld(state)) return {mtp_->Stacks(slot), mtp_->Carry(slot)};
+    return {stk_, carry_};
+  }
+  arcane::BatchRestore Restore(const arcane::ServeRequest& r) {
+    // Every host restore writes the slot, so the slot's MTP history is gone unless the restore brings it back.
+    if (mtp_) mtp_->Restored(Slot(), std::nullopt);
+    bases_.Clear(Slot());  // the open reset the slot; a restore below sets the base again
+    LazyEnd(Slot());
+    arcane::BatchRestore miss;
+    miss.tier = arcane::BatchCacheTier::Host;
+    if (r.ids.size() < 2) {
+      miss.diag.miss = "too_short";
+      return miss;
+    }
+    const auto key = Key(r, r.ids);
+    if (disk_) read_queue_.Opened(key);
+    if (r.cache_control != "auto") {
+      // The client asked for no cache (`cache_control` bypass or guard); the read-ahead queue still notes the open.
+      arcane::BatchRestore skipped = MissedReadAhead(key, 0);
+      skipped.tier = arcane::BatchCacheTier::Host;
+      skipped.diag.miss = "bypass";
+      return skipped;
+    }
+    std::shared_ptr<const Entry> entry;
+    const arcane::BatchRestore restored = Lookup(r, key, entry);
+    MissedReadAhead(key, restored.tokens);
+    // A replay miss by the prompt's own tokens: counts only, so the line is safe on user traffic.
+    if (session_replay_)
+      if (const auto missed = cache_.MissedTail(key, Policy(r.tenant), entry.get()))
+        std::fputs(arcane::SessionReplayDivergenceLine(r.ids.size(), restored.tokens, *missed).c_str(), stderr);
+    return restored;
+  }
+  // `key`: the prompt's cache key, Key(r, r.ids).
+  arcane::BatchRestore Lookup(const arcane::ServeRequest& r, const std::vector<int>& key,
+                                std::shared_ptr<const Entry>& entry) {
+    // A disk state that a stage step read, when it is longer than the host cache's state. The device copy is the
+    // same as a host restore: the bytes are the bytes that Save wrote.
+    if (disk_) {
+      const auto ready = disk_->Take(Query(r, key), Peek(r));
+      if (ready.snapshot) {
+        const double start = arcane::GenerationNow();
+        RestoreSnapshot(ready.snapshot);
+        disk_->Consume(ready);
+        const auto& meta = ready.meta;
+        std::fprintf(stderr, "state_disk restore tokens=%zu tail=%d bytes=%llu seconds=%.6f tag=%llu request=%llu\n",
+                     meta.key.size(), int(!meta.resume.prompt_only), static_cast<unsigned long long>(meta.payload),
+                     arcane::GenerationNow() - start, static_cast<unsigned long long>(read_queue_.Restored(meta.key)),
+                     static_cast<unsigned long long>(request_));
+        counters_.Count(arcane::BatchCacheTier::Disk, meta.key.size());
+        arcane::BatchRestore hit = meta.resume.prompt_only
+            ? arcane::BatchRestore{meta.key.size(), meta.shared}
+            : arcane::BatchRestore{meta.key.size(), false, ready.snapshot->resume.replay, true, false, meta.guarded};
+        hit.tier = arcane::BatchCacheTier::Disk;
+        return Moved(hit, ready.snapshot->resume);
+      }
+      counters_.Count(arcane::BatchCacheTier::Disk, 0);  // the disk tier held nothing longer than the host state
+    }
+    if (session_replay_)
+      if (const auto tail = entry = cache_.FindTail(key, Policy(r.tenant))) {
+        RestoreSnapshot(tail->snapshot);
+        counters_.Count(arcane::BatchCacheTier::Host, tail->snapshot->hist.size());
+        std::fprintf(stderr, "cache_lookup tier=host result=hit tokens=%zu tail=1 closest=0 age_s=0.000 request=%llu "
+                     "reason=none\n", tail->snapshot->hist.size(), static_cast<unsigned long long>(request_));
+        arcane::BatchRestore hit{tail->snapshot->hist.size(), false, tail->snapshot->resume.replay, true, false,
+                                   tail->guarded};
+        hit.tier = arcane::BatchCacheTier::Host;
+        return Moved(hit, tail->snapshot->resume);
+      }
+    // Stop one row early: the final prompt row must run to produce the first token's logits.
+    // A bounded MTP window that restores past its warm-up start warms up from the restored length.
+    entry = cache_.Find(key, Policy(r.tenant), size_t(r.cache_prefix_tokens), arcane::BatchRestoreLimit(r), rows_);
+    if (entry) {
+      const size_t tokens = entry->snapshot->hist.size();
+      RestoreSnapshot(entry->snapshot);
+      counters_.Count(arcane::BatchCacheTier::Host, tokens);
+      std::fprintf(stderr, "cache_lookup tier=host result=hit tokens=%zu tail=0 closest=0 age_s=0.000 request=%llu "
+                   "reason=none\n", tokens, static_cast<unsigned long long>(request_));
+      arcane::BatchRestore hit{tokens, entry->retention == arcane::CacheRetention::Shared};
+      hit.tier = arcane::BatchCacheTier::Host;
+      return hit;
+    }
+    // The host held nothing for this prompt: name why, and count the lookup.
+    counters_.Count(arcane::BatchCacheTier::Host, 0);
+    const auto diag = cache_.Diagnose(key, Policy(r.tenant), size_t(r.cache_prefix_tokens), arcane::BatchRestoreLimit(r),
+                                     rows_, session_replay_);
+    std::fprintf(stderr, "cache_lookup tier=host result=miss tokens=0 tail=0 closest=%zu age_s=%.3f request=%llu "
+                 "reason=%s\n", diag.shared, diag.age_s, static_cast<unsigned long long>(request_),
+                 diag.miss ? diag.miss : "unknown");
+    arcane::BatchRestore miss;
+    miss.tier = arcane::BatchCacheTier::Host;
+    miss.diag = diag;
+    if (!miss.diag.miss) miss.diag.miss = "unknown";
+    return miss;
+  }
+  // x4-tail: one slot checkpoint's bytes for the cut buffer when the engine joins (ARCANE_PF_LAUNCH_ROWS "L+T"), else
+  // 0: the default takes no byte from the budget.
+  static size_t CutBytes(Engine& engine, size_t budget) {
+    if (engine.PrefillJoinRows() <= 0) return 0;
+    engine.SelectStream(0);
+    const size_t bytes = SlotCheckpointIO::Bytes(engine.ActiveSequence());
+    if (bytes * 2 > budget) {
+      std::fprintf(stderr, "prefill cut off: its buffer needs %zu bytes, more than half of the cache budget\n", bytes);
+      return 0;
+    }
+    return bytes;
+  }
+  // x4-tail: the copies that put the selected slot's spans at `position` into the
+  // cut buffer in Save's layout, and the buffer's metadata as Save at `position` after a launch from `window_start`
+  // would set it (the engine checks each source and runs each copy once).
+  std::vector<arcane::PrefillCutCopy> CutPrepare(size_t position, size_t window_start) {
+    std::vector<arcane::PrefillCutCopy> copies;
+    size_t offset = 0;
+    for (const auto& span : SlotCheckpointIO::Spans(engine_.ActiveSequence(), position)) {
+      if (offset + span.bytes > cut_->bytes) throw std::logic_error("prefill cut buffer is too small");
+      copies.push_back({span.pointer, cut_->device + offset, span.bytes});
+      offset += span.bytes;
+    }
+    // any position; Spans lists the pool block of a position off the 128-position grid.
+    if (!arcane::RetainedPrefix::FromFields({position, position, window_start, 0}, cut_->retained))
+      throw std::logic_error("prefill cut needs a position after its window start");
+    cut_->position = position;
+    return copies;
+  }
+  // x4-tail: a slot frontier from the cut buffer, the bytes that checkpoint_save would copy at the cut.
+  void CutSave(SlotCheckpointIO::Buffer& buffer) {
+    size_t used = 0;
+    for (const auto& span : SlotCheckpointIO::Spans(engine_.ActiveSequence(), cut_->position)) used += span.bytes;
+    if (used > buffer.bytes) throw std::logic_error("slot checkpoint buffer is too small");
+    HIP_OK(hipMemcpyAsync(buffer.device, cut_->device, used, hipMemcpyDeviceToDevice, 0));
+    buffer.position = cut_->position;
+    buffer.retained = cut_->retained;
+  }
+  // Fix A: the MTP carry of a point's last row sits after the spans (SlotCheckpointIO::Bytes is their largest size).
+  static constexpr size_t kCarryBytes = BatchMtpSlots::kCarryFloats * sizeof(float);
+  static_assert(kCarryBytes == BatchMtpSlots::kCarryFloats * sizeof(float) && kCarryBytes == size_t(kWide) * sizeof(float),
+                "the checkpoint carry tail holds exactly one BatchMtpSlots::Carry row");
+  static size_t BufferBytes(Engine& engine) {
+    engine.SelectStream(0);
+    return SlotCheckpointIO::Bytes(engine.ActiveSequence()) + kCarryBytes;
+  }
+  // Fix A: an End point's logits row is host memory, at most one per general buffer, plus a final chunk's row.
+  static size_t LogitsBytes(int streams) {
+    return arcane::EndLogitsBytes(streams, size_t(kVocab));
+  }
+  void CopyCarry(SlotCheckpointIO::Buffer& buffer, int slot, bool save) {
+    // The buffers of fix A hold the carry in their tail (Buffer::tail == kCarryBytes): Save leaves it alone.
+    uint8_t* const kept = buffer.device + buffer.bytes - kCarryBytes;
+    float* const carry = mtp_->Carry(slot);
+    HIP_OK(hipMemcpyAsync(save ? static_cast<void*>(kept) : static_cast<void*>(carry),
+                          save ? static_cast<const void*>(carry) : static_cast<const void*>(kept), kCarryBytes,
+                          hipMemcpyDeviceToDevice, 0));
+  }
+  static size_t CheckpointBytes(Engine& engine, int streams, size_t budget) {
+    const size_t total = BufferBytes(engine) * size_t(streams) * arcane::kSlotCheckpoints + LogitsBytes(streams);
+    if (total * 2 > budget) {
+      std::fprintf(stderr, "slot checkpoints off: they need %zu bytes, more than half of the cache budget\n", total);
+      return 0;
+    }
+    return total;
+  }
+  SlotCheckpointIO::Buffer& Buffer(int slot, int index) {
+    return *buffers_.at(size_t(slot) * arcane::kSlotCheckpoints + size_t(index));
+  }
+  // The length that Restore would give this request, with no change to the cache (as Lookup).
+  size_t Peek(const arcane::ServeRequest& r) const {
+    if (r.cache_control != "auto" || r.ids.size() < 2) return 0;
+    const auto key = Key(r, r.ids);
+    if (session_replay_)
+      if (const size_t tail = cache_.PeekTail(key, Policy(r.tenant))) return tail;
+    return cache_.PeekFind(key, Policy(r.tenant), size_t(r.cache_prefix_tokens), arcane::BatchRestoreLimit(r), rows_);
+  }
+  // The disk tier. The identity of this process (binary, checkpoint, settings) names the directory, so another
+  // build never reads these states. Spills only queue; the writer and reader threads do the disk work.
+  void OpenDisk(arcane::StateDiskOptions options, uint64_t host_reserve) {
+    engine_.SelectStream(0);
+    // Spills wait in host memory below the host reserve: at most half of it.
+    options.queue_bytes = std::min<uint64_t>(options.queue_bytes, host_reserve / 2);
+    // The block plan's geometry: the snapshot bytes around the QSA layers.
+    options.block_head_bytes = ConversationStateIO::HeadBytes(engine_.ActiveSequence());
+    options.block_tail_bytes = ConversationStateIO::kTailBytes;
+    auto disk = std::make_unique<arcane::BatchDiskTier<ConversationSnapshot>>(std::move(options),
+                                                                                engine_.ActiveSequence().compact_state);
+    if (!disk->Enabled()) return;
+    disk_ = std::move(disk);
+    // Staged reads count in the cache budget: every save makes room for them too. so does
+    // the writer's queue, which holds the evicted snapshots in pinned memory until their writes end (the part above the
+    // spill slack, BatchConversationCache::SetQueued). A read does not count it: the read waits until the writer frees
+    // its victims (ReadRoom Wait) before it allocates.
+    cache_.SetOutside([this] { return size_t(disk_->Disk().StagedBytes()); });
+    cache_.SetQueued([this] { return size_t(cache_.Reading() ? 0 : disk_->Disk().QueuedBytes()); });
+    // one MemAvailable floor for the saves, the spills and the direct spills, as for the reads; and the
+    // queue may pin only so many bytes beyond the budget while a save allocates beside it.
+    cache_.SetHostFloor(arcane::kStageKeepFree);
+    cache_.SetSpillSlack(arcane::kSpillSlack);
+    cache_.SetDirectMargin(arcane::kDirectMargin);
+    std::fprintf(stderr, "conversation cache: host floor %llu MiB, spill slack %llu MiB\n",
+                 static_cast<unsigned long long>(cache_.HostReserve() >> 20),
+                 static_cast<unsigned long long>(arcane::kSpillSlack >> 20));
+    cache_.SetSpill([this](std::span<const int> key, const arcane::ConversationPolicy& policy,
+                           const std::shared_ptr<const Entry>& entry, int, uint64_t room) {
+      return disk_->Spill(key, policy, entry, room, cache_.Reading());
+    });
+    // The miss ledger: whether a spilled state reached the disk, the refusal word, and the lost list of the last stop.
+    disk_->Attach(cache_);
+  }
+  arcane::DiskQuery Query(const arcane::ServeRequest& r, std::span<const int> key) const {
+    return {key, Policy(r.tenant), size_t(r.cache_prefix_tokens), arcane::BatchRestoreLimit(r), rows_, session_replay_};
+  }
+  size_t DiskPeek(const arcane::ServeRequest& r) {
+    if (!disk_ || r.cache_control != "auto" || r.ids.size() < 2) return 0;
+    const auto key = Key(r, r.ids);
+    return disk_->Peek(Query(r, key));
+  }
+  // An earlier change: a read state is host memory inside the cache budget. Before a new read the host cache evicts for it
+  // as for a client prompt's save; a live resume point leaves when the read queue lets it go
+  // (BatchReadQueue::MayTakeFor: not the reader's own prefix; a point of a session in a slot only if the disk can hold
+  // it, StateDisk::MinTokens). Victims go to disk, and a victim that the disk refuses stays. Then the read room (StageRoom) keeps MemAvailable at
+  // kStageKeepFree or more. A turn behind the first (`queue.read` false) only says that it waits. Host work only: no
+  // device copy, no slot change.
+  arcane::BatchStage Stage(const arcane::ServeRequest& r, size_t floor, const arcane::BatchStageQueue& queue) {
+    const auto key = Key(r, r.ids);
+    const double now = arcane::GenerationNow();
+    read_queue_.Saw(key, queue.position, now);
+    const auto room_now = [&] {
+      return arcane::StageRoom(disk_->Disk().StagedBytes(), HostAvailable(), cache_.HostReserve(),
+                                 disk_->Disk().UnallocatedReadBytes());
+    };
+    uint64_t room = room_now();
+    const size_t below = std::max(floor, Peek(r));
+    const auto status = disk_->StageWith(Query(r, key), below, [&](const arcane::StateMeta& meta) {
+      if (!queue.read) return arcane::StageAdmit{0, "queued"};
+      const auto behind = [&](std::span<const int> point) {
+        // Start plan B3: any live point (MayTake), not only one of a turn behind (Behind). b3-fix: a point of a session
+        // in a slot too, through the disk, when it has the disk's minimum length (MayTakeFor).
+        return read_queue_.MayTakeFor(point, key, queue.position, queue.in_slot && queue.in_slot(point),
+                                      disk_->Disk().MinTokens());
+      };
+      // Fix 2 (cause.md items 7 and 8): a point leaves only when its state is on disk or queued (Took gives its tag);
+      // a refused spill keeps the point in the cache (kept=1, no tag) and names the disk's reason.
+      const auto taken = [&](std::span<const int> point, size_t bytes, bool spilled) {
+        // cand-fri merge of W1 and fix 2: the evicted point's tenant is not in this callback, so the check uses the
+        // local tenant (every state today). For another tenant's point the answer can only keep or drop a host copy;
+        // a restore still matches the whole policy, so no state crosses tenants. Follow-up: pass the victim's policy.
+        const bool out = spilled || disk_->Holds(point, Policy(arcane::kLocalTenant));
+        const char* disk = spilled ? "queued" : out ? "present" : "refused";
+        const uint64_t tag = out ? read_queue_.Took(point) : 0;
+        std::fprintf(stderr, "state_disk host_evict tokens=%zu bytes=%zu reason=read_ahead disk=%s spill=%s kept=%d "
+                     "tag=%llu position=%zu job=%llu\n", point.size(), bytes, disk,
+                     arcane::StageReason(spilled ? "" : disk_->LastSpill()).c_str(), int(!out),
+                     static_cast<unsigned long long>(tag), queue.position, static_cast<unsigned long long>(queue.job));
+        return out;
+      };
+      // The eviction plans with the bytes that the disk writer will free (so a poll during the wait evicts no more)
+      // and keeps kStageKeepFree; the guard then uses only memory that is free now (ReadRoom).
+      auto& disk = disk_->Disk();
+      if (!cache_.MakeRoom(meta.payload, HostAvailable() + disk.QueuedBytes(), behind, taken, arcane::kStageKeepFree)) {
+        const std::string_view refused = cache_.LastRefusal();
+        if (refused == "spill") return arcane::StageAdmit{0, SpillRefusal(disk_->LastSpill())};
+        return arcane::StageAdmit{0, refused == "host" ? "room" : cache_.LastRefusal()};
+      }
+      switch (arcane::ReadRoom(disk.StagedBytes(), HostAvailable(), cache_.HostReserve(), disk.UnallocatedReadBytes(),
+                                 disk.QueuedBytes(), meta.payload)) {
+        case arcane::ReadRoomStep::Start: return arcane::StageAdmit{room = room_now()};
+        case arcane::ReadRoomStep::Wait: return arcane::StageAdmit{room = room_now(), nullptr, true};
+        case arcane::ReadRoomStep::Refuse: break;
+      }
+      return arcane::StageAdmit{room = room_now(), "room"};
+    });
+    std::fputs(arcane::StageLine(status, r.ids.size(), below, room, queue.job).c_str(), stderr);
+    // `tag`: a read took this turn's host point earlier (host_evict tag=); the turn line carries it (state_disk_tag).
+    // Start plan B1a: the best disk state's length also for a refused read, and what the read waits for.
+    return {arcane::StageName(status.state), status.state == arcane::StageState::None ? 0 : status.tokens,
+            arcane::StageReason(status.reason), read_queue_.TagOf(key), status.tokens, arcane::StageWaitCause(status)};
+  }
+  // The stage reason when the disk refused a read-ahead point (MakeRoom "spill"): a non-fault budget word of the
+  // checker where one fits.
+  static const char* SpillRefusal(std::string_view spill) {
+    if (spill == "memory") return "room";
+    if (spill == "busy") return "busy";
+    if (spill == "daily") return "daily";
+    return "spill";
+  }
+  // An open of `key` that did not restore its read-ahead point from disk (`restored`: what it restored). Counts only.
+  arcane::BatchRestore MissedReadAhead(std::span<const int> key, size_t restored) {
+    if (!disk_) return 0;
+    if (const auto [tag, tokens] = read_queue_.Missed(key); tag)
+      std::fprintf(stderr, "state_disk read_ahead_miss tag=%llu tokens=%zu restored=%zu\n",
+                   static_cast<unsigned long long>(tag), tokens, restored);
+    return 0;
+  }
+  // The slot still holds the tail `resident`, which this prompt repeats. The host cache restores only a longer tail
+  // (or the same tokens with other pending rows); otherwise the slot state is the state a restore would write.
+  arcane::BatchRestore Resume(const arcane::ServeRequest& r, arcane::BatchResident resident) {
+    const auto key = Key(r, r.ids);
+    if (const auto tail = cache_.FindTail(key, Policy(r.tenant))) {
+      const auto& snapshot = *tail->snapshot;
+      if (arcane::HostTailFirst(snapshot.hist.size(), snapshot.resume.replay, resident)) {
+        RestoreSnapshot(tail->snapshot);
+        return Moved({snapshot.hist.size(), false, snapshot.resume.replay, true, false, tail->guarded}, snapshot.resume);
+      }
+    } else {
+      cache_.Touch(key, Policy(r.tenant));  // no host tail was hit: keep the session live
+    }
+    // The slot keeps its tail and the MTP history that Settle left with it.
+    std::fprintf(stderr, "slot_resume tokens=%zu replay=%d\n", resident.length, resident.replay);
+    arcane::BatchRestore hit{resident.length, false, resident.replay, true, true, resident.guarded};
+    hit.prompt = resident.prompt;
+    if (hit.prompt && mtp_) mtp_->Restored(Slot(), std::nullopt);  // Keep left the slot's MTP rows alone
+    return hit;
+  }
+  // The next request on `slot` overwrites its tail ("One copy"). The host saves that
+  // state now unless it holds it already. The stream is unchanged since Tail truncated and kept it, so these are the
+  // bytes that Tail would have saved. A request that continues from the tail repeats it: the save is trusted.
+  void Release(int slot, bool resumed) {
+    fork_base_ = -1;  // set below only when this release queues the tail to disk (ForkPoint's base, review M1)
+    cache_.ClearResident(slot);
+    auto held = std::move(held_.at(size_t(slot)));
+    held_.at(size_t(slot)).reset();
+    // Local: the next turn of a kept extension runs on this slot now. No host copy, as before the state was kept.
+    if (held && held->extended && resumed) {
+      ++counters_.extend.slot;
+      return;
+    }
+    if (!held || cache_.HoldsTail(held->key, Policy(held->tenant), held->state.replay)) return;
+    SequenceState& sequence = engine_.ActiveSequence();
+    const double start = arcane::GenerationNow();
+    const auto [stk, carry] = Pairs(held->state, slot);
+    const size_t bytes = ConversationStateIO::Bytes(engine_, sequence, held->state, stk, carry) +
+                         arcane::kConversationPolicyBytes;
+    const size_t evictions = cache_.Evictions();
+    const auto base = Base(slot);
+    const auto share = Share(sequence, held->state, bytes, base);
+    const bool saved = cache_.CaptureTail(held->key, Policy(held->tenant), bytes, HostAvailable(),
+                                          [&] { return SaveSlot(sequence, held->state, stk, carry, base); },
+                                          held->trusted || resumed, held->guarded, false, held->hist, share, 0,
+                                          held->extended);
+    if (!saved) cache_.NoteRefused(held->key, Policy(held->tenant), held->state.length);  // the tail's prompt is its turn's start
+    const auto status = cache_.Status();
+    std::fprintf(stderr, "session_replay spill slot=%d tokens=%zu replay=%d resumed=%d saved=%d refused=%s evicted=%zu "
+                 "bytes=%zu cache_bytes=%zu copy_bytes=%zu shared_bytes=%zu seconds=%.6f\n", slot, held->state.length,
+                 held->state.replay, int(resumed), int(saved), saved ? "-" : status.last.refused.c_str(),
+                 cache_.Evictions() - evictions, bytes, cache_.Bytes(), cache_.CopyBytes(), SharedOf(share, bytes),
+                 arcane::GenerationNow() - start);
+    // Start plan B1a: one line for each state that leaves a slot, with where it went.
+    const uint64_t lineage = cache_.LineageOf(held->key, Policy(held->tenant));
+    const auto released = [&](const char* outcome) {
+      if (held->extended) {
+        const bool kept = saved || std::strcmp(outcome, "disk_queued") == 0;
+        ++(kept ? counters_.extend.saved : counters_.extend.lost);
+        if (kept) counters_.extend.bytes += bytes - SharedOf(share, bytes);
+      }
+      std::fputs(arcane::ReleaseLine("tail", slot, held->state.length, outcome, saved ? "" : status.last.refused, bytes,
+                                       arcane::GenerationNow() - start, lineage).c_str(), stderr);
+    };
+    if (saved) return released("host");
+    // the full blocks of the tail stay on the device and the disk writer reads them in chunks. The host holds
+    // the rest of the state only (about 250 MB at 128K tokens), not the 3 to 5 GB snapshot that the old direct spill
+    // pinned until its write ended. this holds for
+    // a handover too. The next request overwrites the slot at once, so the release waits (bounded) until the writer
+    // has read the device rows (arcane::kHandoverDrainSeconds); when the bound passes, the write is lost as before.
+    if (disk_) {
+      const auto plan = ConversationStateIO::PlanLazy(sequence, held->state, disk_->Disk().BlockRows(),
+                                                      disk_->Disk().BlockHeadBytes(), disk_->Disk().BlockTailBytes());
+      const auto spill = arcane::PlanReleaseSpill(resumed, true, plan.bytes, kLazyMinBytes);
+      if (spill.lazy) {
+        const bool queued = Direct(slot, held->key, Policy(held->tenant), held->state.length, held->guarded, bytes, share,
+                                   [&] { return SaveLazy(slot, sequence, held->state, stk, carry, plan); }, plan.bytes);
+        if (queued) fork_base_ = slot;
+        if (spill.drain_seconds > 0 && queued) {
+          const double waited = arcane::GenerationNow();
+          const bool drained = arcane::DrainHandover(spill, queued, [&](double seconds) { return disk_->Drain(seconds); });
+          drained_ = std::max(drained_, 0.0) + (arcane::GenerationNow() - waited);
+          std::fprintf(stderr, "state_disk handover_drain slot=%d tokens=%zu drained=%d seconds=%.6f\n", slot, held->state.length,
+                       int(drained), arcane::GenerationNow() - waited);
+        }
+        return released(queued ? "disk_queued" : resumed ? "resident" : "lost");
+      }
+    }
+    const bool queued = Direct(slot, held->key, Policy(held->tenant), held->state.length, held->guarded, bytes, share,
+                               [&] { return SaveSlot(sequence, held->state, stk, carry, base); });
+    if (queued) fork_base_ = slot;
+    released(queued ? "disk_queued" : resumed ? "resident" : "lost");
+  }
+  // A save that leaves the full blocks on the device (ConversationStateIO::SaveLazy). The slot's base does not hold it.
+  std::shared_ptr<const ConversationSnapshot> SaveLazy(int slot, SequenceState& sequence, const arcane::ConversationResume& state,
+                                                       float* stk, float* carry,
+                                                       const ConversationStateIO::LazyPlan& plan) {
+    const auto source = std::make_shared<arcane::LazySource>(arcane::DeviceLazyReader(), plan.rows);
+    auto snapshot = ConversationStateIO::SaveLazy(engine_, sequence, state, stk, carry, plan, source, lazy_shadow_);
+    LazyTrack(slot, source);
+    return snapshot;
+  }
+  // MEDIUM-5 (BatchDiskTier::SpillDirect): the host cache refused this slot state, so it goes straight to
+  // disk when the disk tier is on and host memory above the reserve holds its new bytes. Else it is lost, as before.
+  // `lazy`: the bytes of the snapshot that `save` leaves on the device (0: all of it is copied to the host).
+  template<class Save>
+  bool Direct(int slot, std::span<const int> key, const arcane::ConversationPolicy& policy, size_t tokens,
+              bool guarded, size_t bytes, const arcane::SharedSave& share, Save save, size_t lazy = 0) {
+    if (!disk_) return false;
+    const size_t host = lazy ? bytes - lazy : share.host_bytes ? share.host_bytes : bytes;
+    // Shadow mode (ARCANE_LAZY_SHADOW) keeps an eager host copy of the lazy rows too: the room check counts it.
+    const size_t need = lazy ? host + kLazyStagingBytes + (lazy_shadow_ ? lazy : 0) : host;
+    const std::string refused = cache_.Status().last.refused;
+    // the room is MemAvailable above the floor and the direct margin (DirectRoom), no budget cap.
+    const auto result = disk_->SpillDirect(key, policy, guarded, refused, bytes, need, cache_.DirectRoom(HostAvailable()), save,
+                                       lazy ? host : 0);
+    cache_.NoteSpill(key, policy, result);  // the miss ledger: the record of the refused save learns the disk's answer
+    if (result.empty()) return false;
+    // Numbers and fixed words only (the key and the tenant never go to a log line).
+    std::fprintf(stderr, "state_disk direct slot=%d tokens=%zu bytes=%zu need=%zu result=%s reason=%s lazy=%zu host=%zu\n",
+                 slot, tokens, bytes, need, result == "queued" ? "queued" : "refused", result == "queued" ? "-" : result.c_str(), lazy,
+                 host);
+    return result == "queued";
+  }
+  // the session frontier at `cursor` stays in the slot. Shared frontiers stay
+  // host copies (other sessions restore them). A full-window request that warmed its MTP rows keeps its host copy
+  // with them (a checkpoint holds target state only; LOW-1).
+  bool KeepFrontier(const arcane::ServeRequest& r, size_t cursor,
+                    const std::function<bool(const arcane::SlotFrontier&)>& keep) {
+    if (r.cache_control == "bypass") return false;
+    for (const auto& frontier : arcane::BatchCacheFrontiers(r.ids.size(), size_t(r.cache_prefix_tokens), rows_,
+                                                              size_t(r.shared_prefix_tokens))) {
+      if (frontier.position != cursor) continue;
+      // HIGH-1: off the 128-row grid (--prefill 0, or rows that are not a multiple of 128) the host
+      // copy could not be made later, so the host copies it now.
+      if (frontier.retention != arcane::CacheRetention::Session || !arcane::SlotFrontierGrid(cursor, rows_))
+        return false;
+      if (MtpHistory(r) && mtp_->Live(Slot(), cursor)) return false;
+      const auto key = Key(r, r.ids);
+      const std::span<const int> below(key.data(), cursor);
+      // Asked before the marks below, as Capture asks it before Admit.
+      const arcane::SlotFrontier meta{size_t(r.cache_prefix_tokens), frontier.speculative,
+                                        cache_.ProvenBelow(below, Policy(r.tenant))};
+      if (!keep(meta)) return false;
+      cache_.KeepInSlot(below, Policy(r.tenant), frontier.speculative);
+      std::fprintf(stderr, "slot_frontier keep slot=%d tokens=%zu speculative=%d\n", Slot(), cursor,
+                   int(frontier.speculative));
+      return true;
+    }
+    return false;
+  }
+  // MEDIUM-2: Find's rule for a host frontier of the point's length (Lookup), so the slot and the host restore the
+  // same length for one prompt.
+  bool FrontierFits(const arcane::ServeRequest& r, const arcane::SlotCheckpoint& point) const {
+    if (r.cache_control != "auto" || r.ids.size() < 2) return false;
+    return arcane::SlotFrontierFits(point.hist.size(), point.frontier.boundary, r.ids.size(),
+                                      size_t(r.cache_prefix_tokens), arcane::BatchRestoreLimit(r), rows_);
+  }
+  // Whether Resume would restore a host tail instead of the slot's tail (FindTail and HostTailFirst, with no change
+  // to the cache): then the open drops the slot's points, and the Frontier points go to the host first.
+  bool ResumeHost(const arcane::ServeRequest& r, arcane::BatchResident resident) const {
+    const auto [length, replay] = cache_.PeekTailState(Key(r, r.ids), Policy(r.tenant));
+    return length && arcane::HostTailFirst(length, replay, resident);
+  }
+  // HIGH-1: an open writes over the slot's Frontier point (another session, a reset, a host restore): its host copy,
+  // as a Capture at its position would save it, with its speculative and proven flags (MEDIUM-3). The rows below
+  // the point are the slot's own and the fixed state is in the checkpoint buffer (SlotCheckpointIO::SaveFrom). A
+  // refused copy loses the state (speed only); the open goes on.
+  void Handover(int slot, int index, const arcane::SlotCheckpoint& point) {
+    SequenceState& sequence = engine_.ActiveSequence();
+    const double start = arcane::GenerationNow();
+    const size_t length = point.hist.size();
+    const auto state = arcane::BatchFrontierResume(length, point.frontier.boundary);
+    const size_t bytes = ConversationStateIO::BytesAt(engine_, sequence, state, length, stk_, carry_) +
+                         arcane::kConversationPolicyBytes;
+    const size_t evictions = cache_.Evictions();
+    const auto base = Base(slot);
+    const auto share = Share(sequence, state, bytes, base);
+    const arcane::CacheFrontier frontier{length, arcane::CacheRetention::Session, point.frontier.speculative};
+    const auto save = [&] {
+      auto snapshot = SlotCheckpointIO::SaveFrom(engine_, sequence, Buffer(slot, index), point, state, stk_, carry_, base);
+      // The slot holds the snapshot's rows. A base with more rows stays: it shares more with the tail save next.
+      if (!base.snapshot || base.rows <= length) bases_.Hold(slot, snapshot);
+      return snapshot;
+    };
+    const bool saved = cache_.Capture(point.key, Policy(point.tenant), frontier, bytes, HostAvailable(), save, point.hist,
+                                      share, point.frontier.proven);
+    if (!saved) cache_.NoteRefused(point.key, Policy(point.tenant), point.hist.size());
+    // Numeric fields only (a test script sums them). copy_bytes: the bytes that the device copied (not the cache's copy class).
+    // `request`: the open that wrote over the point (fix 2, item 10).
+    std::fprintf(stderr, "slot_frontier_handover slot=%d tokens=%zu speculative=%d saved=%d evicted=%zu bytes=%zu "
+                 "copy_bytes=%zu shared_bytes=%zu cache_bytes=%zu seconds=%.6f request=%llu\n", slot, length,
+                 int(point.frontier.speculative), int(saved), cache_.Evictions() - evictions, bytes,
+                 saved ? bytes - SharedOf(share, bytes) : 0, saved ? SharedOf(share, bytes) : 0, cache_.Bytes(),
+                 arcane::GenerationNow() - start, static_cast<unsigned long long>(request_));
+    const bool queued = !saved && Direct(slot, point.key, Policy(point.tenant), length, false, bytes, share, save);
+    std::fputs(arcane::ReleaseLine("frontier", slot, length, saved ? "host" : queued ? "disk_queued" : "lost",
+                                     saved ? "" : cache_.Status().last.refused, bytes, arcane::GenerationNow() - start,
+                                     cache_.LineageOf(point.key, Policy(point.tenant))).c_str(), stderr);
+  }
+  // Part B: another session's open drops the slot's points, and Release has just given up
+  // the tail `tail`. The general point (slot, index) goes to disk as a derived state: its full trunk blocks are the
+  // tail's (StateDisk::SpillDerived), so the host copies only the fixed state from the checkpoint buffer, the rows of
+  // the open block and the stacks (about 152 to 260 MB). It restores as a tail does (contract A). A refusal or a fault
+  // (any std::exception, review M2) loses only this point (speed only); the open goes on. Only a tail that this release
+  // queued now is a base (review M1): a tail that was on disk before may hold the bytes of another computation.
+  void ForkPoint(int slot, int index, const arcane::SlotCheckpoint& point, std::span<const int> tail) {
+    if (!disk_) return;
+    const bool base_now = fork_base_ == slot;
+    fork_base_ = -1;
+    const double start = arcane::GenerationNow();
+    const size_t length = point.hist.size();
+    std::string result;
+    size_t need = 0;
+    try {
+      result = ForkSpill(slot, index, point, tail, base_now, need);
+    } catch (const std::exception& error) {
+      std::fprintf(stderr, "state_disk fork_fault slot=%d tokens=%zu error=%s\n", slot, length, error.what());
+      result = "fault";
+    }
+    const bool queued = result == "queued";
+    std::fputs(arcane::ReleaseLine("fork", slot, length, queued ? "disk_queued" : "lost", queued ? "" : result, need,
+                                     arcane::GenerationNow() - start,
+                                     cache_.LineageOf(point.key, Policy(point.tenant))).c_str(), stderr);
+  }
+  // ForkPoint's copy and spill: "queued" or the refusal word; `need` gets the host bytes that the copy takes.
+  std::string ForkSpill(int slot, int index, const arcane::SlotCheckpoint& point, std::span<const int> tail, bool base_now,
+                        size_t& need) {
+    SequenceState& sequence = engine_.ActiveSequence();
+    const size_t length = point.hist.size();
+    arcane::ConversationResume state;  // a tail-class state with no pending rows and no MTP rows
+    state.length = length;
+    const size_t blocks = length / std::max<size_t>(disk_->Disk().BlockRows(), 1);
+    const auto derived = ConversationStateIO::DerivedIntervals(sequence, state, disk_->Disk().BlockRows(),
+                                                               disk_->Disk().BlockHeadBytes(),
+                                                               disk_->Disk().BlockTailBytes(), blocks);
+    const size_t bytes = ConversationStateIO::BytesAt(engine_, sequence, state, length, stk_, carry_) +
+                         arcane::kConversationPolicyBytes;
+    need = bytes - std::min<size_t>(bytes, arcane::RangeBytes(derived));
+    if (derived.empty()) return "policy";
+    return disk_->SpillFork(point.key, Policy(point.tenant), point.guarded, tail, base_now, blocks, need,
+                            cache_.DirectRoom(HostAvailable()),
+                            [&] { return SlotCheckpointIO::SaveDerived(engine_, sequence, Buffer(slot, index), point, state,
+                                                                       stk_, carry_, derived); });
+  }
+  // frontier-copy: the open on the selected (target) slot missed the host, and
+  // another slot holds Frontier point (from, index) for its prefix. SlotCheckpointIO::CopyTo writes the target the
+  // device state that a host snapshot of that point (as Handover saves it) and its restore write, slot to slot (fc-d2d):
+  // the host keeps no bytes, the copy needs no cache room and evicts nothing, and the target holds no base. A refusal
+  // (0) leaves the open to the host restore.
+  arcane::BatchRestore FrontierCopy(const arcane::ServeRequest& r, int from, int index,
+                                      const arcane::SlotCheckpoint& point) {
+    const int target = Slot();
+    const double start = arcane::GenerationNow();
+    // W1: only a point of the request's own tenant is copied (BatchSession::Donor picks no other). Checked
+    // before any write; the open then takes the host path.
+    if (point.tenant != r.tenant) return 0;
+    // As a slot Frontier load (checkpoint_load): a host frontier hit is a whole pool block and prefill chunk with no
+    // pending rows (design section 2). Checked before any write.
+    if (!arcane::SlotFrontierGrid(point.hist.size(), rows_, point.replay))
+      throw std::logic_error("slot frontier resume needs a grid point with no pending rows");
+    // As Restore: every host restore writes the slot, so its MTP history and base are gone.
+    if (mtp_) mtp_->Restored(target, std::nullopt);
+    bases_.Clear(target);
+    LazyEnd(target);
+    // The session selects the target again on every exit; this guard covers the hook alone.
+    const struct Reselect { Engine& engine; int slot; ~Reselect() { engine.SelectStream(slot); } } reselect{engine_, target};
+    engine_.SelectStream(from);
+    SequenceState& donor = engine_.ActiveSequence();
+    engine_.SelectStream(target);
+    SequenceState& sequence = engine_.ActiveSequence();
+    const size_t length = point.hist.size();
+    const auto state = arcane::BatchFrontierResume(length, point.frontier.boundary);
+    const size_t bytes = ConversationStateIO::BytesAt(engine_, donor, state, length, stk_, carry_) +
+                         arcane::kConversationPolicyBytes;
+    const size_t evictions = cache_.Evictions();
+    const char* reason = nullptr;
+    const double copy = arcane::GenerationNow();
+    // Only an allocation may fall back: CopyTo makes its host lists before its first write to the target. Any other
+    // failure poisons the worker, as a failed host restore does.
+    try {
+      SlotCheckpointIO::CopyTo(engine_, donor, Buffer(from, index), point, state, stk_, carry_, sequence);
+    } catch (const std::bad_alloc&) {
+      reason = "memory";
+    }
+    const double copied = reason ? 0 : arcane::GenerationNow() - copy;
+    // A Frontier hit keeps the session live, as a slot Frontier load does.
+    if (!reason) cache_.Touch(point.key, Policy(point.tenant));
+    // Fixed identifiers and numbers only; the fields of the host copy, so the parsers do not change. copy_bytes: the
+    // snapshot bytes that the device copied slot to slot (shared_bytes 0: no host chunks).
+    std::fprintf(stderr, "slot_frontier_copy slot=%d from=%d tokens=%zu speculative=%d result=%s reason=%s evicted=%zu "
+                 "bytes=%zu copy_bytes=%zu shared_bytes=%zu cache_bytes=%zu pinned_bytes=%zu copy_seconds=%.6f "
+                 "seconds=%.6f\n", target, from, length, int(point.frontier.speculative), reason ? "refused" : "hit",
+                 reason ? reason : "none", cache_.Evictions() - evictions, bytes, reason ? 0 : bytes, size_t(0),
+                 cache_.Bytes(), arcane::SnapshotChunkPool::Instance().PinnedBytes(), copied,
+                 arcane::GenerationNow() - start);
+    if (reason) return 0;
+    return length;
+  }
+  // Header point: the first prefill command of a cold request on the selected (target) slot
+  // copies checkpoint (from, index) of another slot, whose rows below the point stay as they are while it runs. Device to
+  // device, no host stage and no cache room (SlotCheckpointIO::CopyPointTo). Returns the point's length, 0 for no copy.
+  size_t PointCopy(const arcane::ServeRequest& r, int from, int index, const arcane::SlotCheckpoint& point) {
+    const int target = Slot();
+    // Twin prompts (ARCANE_TWIN): an End point too, with the MTP carry that its outputs name (as checkpoint_load).
+    const bool end = point.kind == arcane::CheckpointKind::End;
+    if (point.tenant != r.tenant || (point.kind != arcane::CheckpointKind::Pre && !end) || point.replay != 0) return 0;
+    if (target == from) return 0;
+    // As a checkpoint load: a restore writes the slot, so its MTP history, base and lazy disk reads are gone.
+    if (mtp_) mtp_->Restored(target, std::nullopt);
+    bases_.Clear(target);
+    LazyEnd(target);
+    const struct Reselect { Engine& engine; int slot; ~Reselect() { engine.SelectStream(slot); } } reselect{engine_, target};
+    engine_.SelectStream(from);
+    SequenceState& donor = engine_.ActiveSequence();
+    engine_.SelectStream(target);
+    SequenceState& sequence = engine_.ActiveSequence();
+    SlotCheckpointIO::CopyPointTo(donor, Buffer(from, index), point, sequence);
+    if (end && mtp_ && point.outputs && point.outputs->carry) CopyCarry(Buffer(from, index), target, false);
+    return point.hist.size();
+  }
+  // HIGH-2: the open resumes from the slot's own Frontier point. The slot's tail is the output that the prompt left
+  // (Pi drops the reasoning), and the open writes over it: it leaves without a host copy.
+  void Drop(int slot) {
+    cache_.ClearResident(slot);
+    auto held = std::move(held_.at(size_t(slot)));
+    held_.at(size_t(slot)).reset();
+    if (held) std::fprintf(stderr, "slot_frontier drop slot=%d tokens=%zu\n", slot, held->state.length);
+  }
+  // The first frontier after `cursor` that Capture may save (merged bulk launches end there).
+  size_t NextCapture(const arcane::ServeRequest& r, size_t cursor) const {
+    size_t next = SIZE_MAX;
+    if (r.cache_control == "bypass") return next;
+    for (const auto& frontier : arcane::BatchCacheFrontiers(r.ids.size(), size_t(r.cache_prefix_tokens), rows_,
+                                                              size_t(r.shared_prefix_tokens)))
+      if (frontier.position > cursor) next = std::min(next, frontier.position);
+    return next;
+  }
+  // x4-tail: `from` (the cut buffer) holds the fixed state at `cursor` while the slot holds later rows.
+  void Capture(const arcane::ServeRequest& r, size_t cursor, const SlotCheckpointIO::Buffer* from = nullptr) {
+    if (r.cache_control == "bypass") return;
+    for (const auto& frontier : arcane::BatchCacheFrontiers(r.ids.size(), size_t(r.cache_prefix_tokens), rows_,
+                                                              size_t(r.shared_prefix_tokens))) {
+      if (frontier.position != cursor) continue;
+      auto state = arcane::BatchFrontierResume(cursor, size_t(r.cache_prefix_tokens));
+      // A full-window request saves its MTP rows when it warmed the whole prefix (else target state, same key).
+      const int slot = Slot();
+      if (const auto held = MtpHistory(r) ? mtp_->Live(slot, cursor) : std::nullopt) {
+        state.mpos = held->Mpos();
+        state.have_carry = true;
+      }
+      const auto [stk, carry] = Pairs(state, slot);
+      SequenceState& sequence = engine_.ActiveSequence();
+      const size_t bytes = (from ? ConversationStateIO::BytesAt(engine_, sequence, state, cursor, stk, carry)
+                                 : ConversationStateIO::Bytes(engine_, sequence, state, stk, carry)) +
+                           arcane::kConversationPolicyBytes;
+      const size_t evictions = cache_.Evictions(), superseded = cache_.SupersededEvictions();
+      const auto base = Base(slot);
+      const auto save = [&] {
+        if (!from) return SaveSlot(sequence, state, stk, carry, base);
+        // Handover's rule: the slot holds the snapshot's rows; a base with more rows stays.
+        arcane::SlotCheckpoint point;
+        point.hist.assign(r.ids.begin(), r.ids.begin() + std::ptrdiff_t(cursor));
+        auto snapshot = SlotCheckpointIO::SaveFrom(engine_, sequence, *from, point, state, stk, carry, base);
+        if (!base.snapshot || base.rows <= cursor) bases_.Hold(slot, snapshot);
+        return snapshot;
+      };
+      const bool saved = cache_.Capture(Key(r, r.ids), Policy(r.tenant), frontier, bytes, HostAvailable(), save,
+                                        r.ids, Share(sequence, state, bytes, base));
+      if (!saved) cache_.NoteRefused(std::span<const int>(r.ids.data(), frontier.position), Policy(r.tenant));
+      // Eviction trace for the retention policy check.
+      std::fprintf(stderr, "cache_capture tokens=%zu class=%s saved=%d evicted=%zu superseded_evicted=%zu cache_bytes=%zu\n",
+                   cursor, frontier.retention == arcane::CacheRetention::Shared ? "shared" : "session", int(saved),
+                   cache_.Evictions() - evictions, cache_.SupersededEvictions() - superseded, cache_.Bytes());
+    }
+  }
+  // Session replay (G15): save the finished request's state through its last published token but one. The rule is
+  // ConversationTailState, shared with serial serve: a window cut by a stop or limit is truncated, not skipped.
+  // A tail of a replayed turn is trusted: it replaces the older states of its branch. With a guard (reasoning, or a
+  // continuation job) it is trusted only when the replayed tail was guarded too, which shows that this client sends
+  // the reasoning back. Any other tail is speculative until a later prompt repeats it. Returns the tail state that
+  // the slot keeps for the next turn, saved or not.
+  std::optional<arcane::BatchResident> Tail(const arcane::ServeRequest& r, std::span<const int> generated,
+                                              int pending, arcane::BatchTailSource source) {
+    const bool extend = ExtendTails() && r.cache_tail == "extend" && source.slot >= 0 && !repeats_.at(size_t(source.slot));
+    const auto kept = arcane::ExtendTailState(engine_.Length(), r.ids.size(), generated.size(), pending, extend);
+    if (!kept) {
+      std::fprintf(stderr, "session_replay skip length=%zu generated=%zu replay=%d\n", size_t(engine_.Length()),
+                   generated.size(), pending);
+      return std::nullopt;
+    }
+    const size_t logical = kept->length;
+    const int replay = kept->replay;
+    if (engine_.Length() > logical) engine_.Truncate(logical);
+    SequenceState& sequence = engine_.ActiveSequence();
+    std::vector<int> hist(r.ids);
+    hist.insert(hist.end(), generated.begin(), generated.end() - 1);
+    arcane::ConversationResume state;
+    state.length = logical;
+    state.replay = replay;
+    if (extend && generated.size() == 1) return Keep(r, std::move(hist), state, source);
+    state.next_id = generated.back();
+    const int slot = Slot();
+    const double start = arcane::GenerationNow();
+    // A full-window tail keeps the MTP history up to its last row (the slot keeps it too, for slot resume).
+    if (const auto held = MtpHistory(r) ? mtp_->Settle(slot, logical) : std::nullopt) {
+      state.mpos = held->Mpos();
+      state.have_carry = true;
+    } else if (mtp_ && !MtpHistory(r)) {
+      mtp_->Restored(slot, std::nullopt);  // the slot's MTP rows no longer match its target rows
+    }
+    const auto [stk, carry] = Pairs(state, slot);
+    const size_t bytes = ConversationStateIO::Bytes(engine_, sequence, state, stk, carry) +
+                         arcane::kConversationPolicyBytes;
+    const bool guarded = r.cache_tail != "auto";
+    const bool trusted = source.replayed && (!guarded || source.guarded);
+    // With slot resume the slot keeps this state, so the host copy takes only free room (Release saves it later).
+    const bool resident = slot_resume_ && source.slot >= 0;
+    const size_t evictions = cache_.Evictions();
+    auto key = Key(r, hist);
+    const auto base = Base(slot);
+    const auto share = Share(sequence, state, bytes, base);
+    const bool saved = cache_.CaptureTail(key, Policy(r.tenant), bytes, HostAvailable(),
+                                          [&] { return SaveSlot(sequence, state, stk, carry, base); },
+                                          trusted, guarded, resident, hist, share, r.ids.size());
+    if (!saved) cache_.NoteRefused(key, Policy(r.tenant), r.ids.size());
+    if (resident) {
+      cache_.SetResident(source.slot, key, replay, Policy(r.tenant));
+      held_.at(size_t(source.slot)) = Held{std::move(hist), std::move(key), state, trusted, guarded, r.tenant, r.ids.size()};
+    }
+    std::fprintf(stderr, "session_replay tail tokens=%zu replay=%d saved=%d trusted=%d evicted=%zu bytes=%zu "
+                 "cache_bytes=%zu copy_bytes=%zu shared_bytes=%zu seconds=%.6f\n", logical, replay, int(saved),
+                 int(trusted), cache_.Evictions() - evictions, bytes, cache_.Bytes(), cache_.CopyBytes(),
+                 SharedOf(share, bytes), arcane::GenerationNow() - start);
+    // A resident copy stays in its slot: Release saves it, or sends it to disk, when the slot needs the room.
+    if (!saved && !resident)
+      Direct(slot, key, Policy(r.tenant), logical, guarded, bytes, share,
+             [&] { return SaveSlot(sequence, state, stk, carry, base); });
+    return arcane::BatchResident{logical, replay, guarded};
+  }
+  // Local (Halo-Management), ARCANE_HALO_EXTEND_TAIL: the state of a tail extension job (server/tool_tail.py) that
+  // stopped at its first token. Its prompt is the history as the session's next request renders it, so the next turn
+  // resumes there. The slot keeps it and nothing is copied now: the next turn usually finds its slot untouched. When
+  // another session takes the slot first, Release makes the one host (or disk) copy. The state holds target rows only.
+  std::optional<arcane::BatchResident> Keep(const arcane::ServeRequest& r, std::vector<int> hist,
+                                              const arcane::ConversationResume& state, arcane::BatchTailSource source) {
+    auto key = Key(r, hist);
+    // The state takes the place of the turn's own tail, so it has that tail's trust, and the tail is useless now.
+    const auto replaced = std::exchange(replaced_.at(size_t(source.slot)), std::nullopt);
+    const bool same = replaced && replaced->tenant == r.tenant;
+    const bool trusted = (source.replayed && source.guarded) || (same && replaced->trusted);
+    const bool retired = same && cache_.Retire(replaced->dead, Policy(r.tenant));
+    ++counters_.extend.kept;
+    std::fprintf(stderr, "tail_extend keep slot=%d tokens=%zu trusted=%d retired=%d\n", source.slot, state.length,
+                 int(trusted), int(retired));
+    cache_.SetResident(source.slot, key, state.replay, Policy(r.tenant));
+    held_.at(size_t(source.slot)) = Held{std::move(hist), std::move(key), state, trusted, true, r.tenant, r.ids.size(), true};
+    return arcane::BatchResident{state.length, state.replay, true, true};
+  }
+  // At the open of an extension job, before the slot gives up its tail: whether that tail is the one that the job renders
+  // again (the job repeats its whole prompt; tool_tail.extension sends no other job). A job that repeats the whole tail
+  // keeps nothing (ExtendRepeatsTail).
+  void Replaces(const arcane::ServeRequest& r) {
+    auto& replaced = replaced_.at(size_t(Slot()));
+    const auto& held = held_.at(size_t(Slot()));
+    replaced.reset();
+    repeats_.at(size_t(Slot())) = false;
+    if (!ExtendTails() || r.cache_tail != "extend") return;
+    const auto key = Key(r, r.ids);
+    const bool own = held && held->tenant == r.tenant;
+    const size_t common = own ? arcane::CommonTokens(held->key, key) : 0;
+    repeats_.at(size_t(Slot())) = arcane::ExtendRepeatsTail(common, own ? held->key.size() : 0,
+                                                              cache_.PeekTail(key, Policy(r.tenant)), key.size());
+    if (own && common >= held->prompt && common < held->key.size()) replaced = Replaced{held->trusted, r.tenant, held->key};
+  }
+  // Counts a restore of a kept extension from the host or the disk, and marks it for the session (its rows).
+  arcane::BatchRestore Moved(arcane::BatchRestore hit, const arcane::ConversationResume& resume) {
+    hit.prompt = arcane::ConversationPromptTail(resume);
+    if (hit.prompt) ++counters_.extend.moved, counters_.extend.moved_tokens += hit.tokens;
+    return hit;
+  }
+  // a tail save that pinned new chunks on the device worker stopped every decoder (0.19 s at 32K, 0.65 s at
+  // 128K). The pool's helper pins the tails of the decoding slots while they decode, so the save takes idle chunks.
+  // It stays inside the pinned limit (the cache budget) and leaves the host reserve free.
+  void Expect(const arcane::ServeRequest& r, int slot, size_t rows) {
+    // less the chunks that the save shares with the state that the slot holds now.
+    const size_t whole = rows ? ConversationStateIO::SaveBytes(engine_.ActiveSequence(), rows, MtpHistory(r)) : 0;
+    const size_t shared = rows ? ConversationStateIO::SharedBytes(engine_.ActiveSequence(), rows, Base(slot)) : 0;
+    expected_.at(size_t(slot)) = whole > shared ? whole - shared : 0;
+    const uint64_t floor = cache_.HostReserve() + arcane::SnapshotChunkPool::kChunkBytes;
+    arcane::SnapshotChunkPool::Instance().Reserve(std::accumulate(expected_.begin(), expected_.end(), size_t(0)),
+                                                    [floor] { return arcane::AvailableHostMemory().value_or(0) >= floor; });
+  }
+  // The tail that a slot keeps after its request (slot resume), with what Release needs to save it.
+  // `hist`: the tail's tokens; `key`: its cache key; `tenant`: its request's tenant, the policy of its saves.
+  struct Held {
+    std::vector<int> hist, key;
+    arcane::ConversationResume state;
+    bool trusted = false, guarded = false;
+    arcane::StateTenant tenant = arcane::kLocalTenant;
+    size_t prompt = 0;      // local: the prompt length of the request that left the tail
+    bool extended = false;  // local: a kept extension (Keep)
+  };
+  // Local: the tail that the open extension job renders with other tokens (Replaces). `dead`: its key.
+  struct Replaced {
+    bool trusted = false;
+    arcane::StateTenant tenant = arcane::kLocalTenant;
+    std::vector<int> dead;
+  };
+  std::array<std::optional<Replaced>, kMaxRows> replaced_;
+  std::array<bool, kMaxRows> repeats_{};  // local: the slot's open extension job repeats the whole old tail
+  Engine& engine_;
+  BatchMtpSlots* mtp_ = nullptr;
+  const bool session_replay_, slot_resume_;
+  const size_t checkpoint_bytes_;
+  const size_t cut_bytes_;  // x4-tail: the cut buffer, 0 without joins
+  std::vector<std::unique_ptr<SlotCheckpointIO::Buffer>> buffers_;
+  std::unique_ptr<SlotCheckpointIO::Buffer> cut_;
+  std::array<std::optional<Held>, kMaxRows> held_;
+  std::array<size_t, kMaxRows> expected_{};  // per slot: the bytes of the tail that its request may save (Expect)
+  arcane::SlotBases<ConversationSnapshot, kMaxRows> bases_;  // an earlier change
+  // ARCANE_LAZY_SHADOW=1 (a soak check): a lazy spill keeps the eager copy and the writer compares its pieces with it.
+  const bool lazy_shadow_ = [] { const char* on = arcane::SwitchText("ARCANE_LAZY_SHADOW"); return on && on[0] == '1'; }();
+  std::array<std::vector<std::weak_ptr<arcane::LazySource>>, kMaxRows> lazy_;  // (LazyTrack)
+  arcane::BatchConversationCache<ConversationSnapshot> cache_;
+  // Declared after cache_: it is destroyed first, so no writer job outlives the entries that it holds.
+  std::unique_ptr<arcane::BatchDiskTier<ConversationSnapshot>> disk_;
+  bool fork_points_ = false;  // SetForkPoints
+  int fork_base_ = -1;  // the slot whose Release queued its tail to disk in this open (ForkPoint's base), or -1
+  arcane::BatchReadQueue read_queue_;  // the waiting turns and the points that reads took
+  uint64_t request_ = 0;  // the request whose open runs now (the log tag of restore and handover lines)
+  arcane::DurableMemo<arcane::StateTenant> durable_;  // the miss ledger's disk probes (hooks.durable)
+  double drained_ = -1;   // the miss ledger: seconds that releases waited for the writer since the last open (hooks.drained)
+  const int rows_;
+  float* const stk_;
+  float* const carry_;
+  // Per-tier counters: Lookup counts the host and disk tiers, BatchSession the slot tier (slot_served).
+  arcane::BatchCacheCounters counters_;
+};
+
+// Solo speculative steps for batch serving (G6a). Prompt pairing mirrors RunPrompt and
+// each step mirrors one greedy RunGen iteration with overlap and head_auto off. Draft state is per request.
+class BatchSpecDecoder : public BatchMtpSlots {
+ public:
+  // blocks: the serve --draft-blocks selection; empty keeps the built-in 64K selection.
+  explicit BatchSpecDecoder(Engine& engine, const std::vector<int>& blocks = {}) : engine_(engine) {
+    for (int slot = 0; slot < kMaxRows; ++slot) {
+      stk_[slot] = Zeros<float>(size_t(stk_rows_) * kWide);
+      carry_[slot] = Zeros<float>(kCarryFloats);
+    }
+    if (arcane::SpecSpanOn())
+      std::fprintf(stderr, "verify span: %d rows for a solo step (ARCANE_SPEC_SPAN=%d)\n", engine_.SpanRows(),
+                   arcane::SpecSpanRows());
+    // One head for every request in last-row mode (draft_q > 0), never adapted. It changes only the drafts.
+    if (blocks.empty()) {
+      engine_.DraftHead({kDefaultDraftBlocks.begin(), kDefaultDraftBlocks.end()}, true, false, false);
+    } else {
+      engine_.DraftHead(blocks, true, false, false);
+      std::fprintf(stderr, "%s\n", ServeDraftHeadLine((int)blocks.size(), (int)kDefaultDraftBlocks.size(),
+                                                      engine_.DraftTokenBytes()).c_str());
+    }
+  }
+  arcane::BatchSpecHooks Hooks() {
+    arcane::BatchSpecHooks hooks;
+    hooks.check = [](const arcane::ServeRequest& r) { return Check(r); };
+    hooks.open = [this](uint64_t id, int slot, const arcane::ServeRequest& r, size_t cached) { Open(id, slot, r, cached); };
+    hooks.chunk = [this](uint64_t id, size_t start, int rows, bool bulk) { Chunk(states_.at(id), start, rows, bulk); };
+    hooks.stacks = [this](uint64_t id, size_t start, int rows) {
+      return DraftWarmupRow(start, rows, states_.at(id).mtp_start);
+    };
+    hooks.first = [this](uint64_t id, int token) { First(states_.at(id), token); };
+    hooks.step = [this](uint64_t id, int last, size_t remaining, uint64_t position) {
+      return Solo(states_.at(id), last, remaining, position);
+    };
+    hooks.replay = [this](uint64_t id) { return states_.at(id).replay; };
+    // The done event's draft counters (arcane_turn draft_proposed, draft_accepted, spec_rounds).
+    hooks.stats = [this](uint64_t id) {
+      const State& s = states_.at(id);
+      return arcane::BatchDraftStats{s.proposed, s.accepted, s.steps, s.tally};
+    };
+    // The same counters after each speculative step (arcane_decode); no tally copy.
+    hooks.counts = [this](uint64_t id) {
+      const State& s = states_.at(id);
+      return arcane::BatchDraftCounts{s.proposed, s.accepted, s.steps};
+    };
+    hooks.close = [this](uint64_t id) {
+      const State& s = states_.at(id);
+      // The tail save (Settle) runs after the close and reads these pending pairs.
+      closed_.at(size_t(s.slot)) = Closed{s.mpos, s.ctoks, s.Full()};
+      // Opt-in draft statistics (G15 A/B: a tail restore starts the MTP warm-up at the restored length).
+      if (arcane::SwitchText("ARCANE_SPEC_STATS"))
+        std::fprintf(stderr, "spec_stats id=%llu cached=%zu proposed=%ld accepted=%ld steps=%ld lookup_steps=%ld "
+                     "lookup_proposed=%ld lookup_accepted=%ld mtp_origin=%zu mtp_continued=%d mtp_restarts=%d\n",
+                     static_cast<unsigned long long>(id), s.cached, s.proposed, s.accepted, s.steps, s.lookup_steps,
+                     s.lookup_proposed, s.lookup_accepted, s.origin, int(s.continued), s.mtp_restarts);
+      // Draft catch-up counters: drafts after packed rows show whether the flushed MTP state still drafts well.
+      if (s.packed_rows)
+        std::fprintf(stderr, "spec_catchup id=%llu packed_rows=%d flushes=%d resumed_steps=%d resumed_proposed=%d "
+                     "resumed_accepted=%d\n", static_cast<unsigned long long>(id), s.packed_rows, s.flushes,
+                     s.resumed_steps, s.resumed_proposed, s.resumed_accepted);
+      // Local (Halo-Management): packed lead counters of the whole process so far (ARCANE_HALO_PACKED_LEAD).
+      if (packed_lead_on_ && arcane::SwitchText("ARCANE_SPEC_STATS"))
+        std::fprintf(stderr, "spec_packed_lead launched=%ld used=%ld discarded=%ld\n", lead_launched_, lead_used_,
+                     lead_discarded_);
+      states_.erase(id);
+    };
+    hooks.commit = [this](uint64_t id, int last) { return Commit(states_.at(id), last); };
+    // Grouped MTP passes for greedy requests in packed verification.
+    hooks.propose_all = [this](const std::vector<uint64_t>& ids, const std::vector<int>& last,
+                               const std::vector<size_t>& remaining, const std::vector<uint64_t>& position,
+                               const std::vector<int>& cap) { return ProposeAll(ids, last, remaining, position, cap); };
+    hooks.regroup = regroup_caps_;
+    if (packed_lead_on_) {
+      engine_.EnablePackedLead();
+      hooks.lead = [this](const std::vector<uint64_t>& ids, const std::vector<size_t>& remaining) {
+        PackedLead(ids, remaining);
+      };
+    }
+    hooks.want = [this](uint64_t id, int last) {
+      const State& s = states_.at(id);
+      if (s.mtp_off || s.history.Empty() || s.history.Back() != last) return 0;
+      return int(Lookup(s, std::max(s.spec, s.lookup)).size());
+    };
+    hooks.propose = [this](uint64_t id, int last, size_t remaining, uint64_t position, int cap) {
+      State& s = states_.at(id);
+      const int replay = s.replay;
+      return arcane::VerifySpan{s.slot, Propose(s, last, remaining, position, cap), replay, 1};
+    };
+    hooks.accept = [this](uint64_t id, int first, std::span<const int> greedy) {
+      settle_.push_back(id);
+      return Accept(states_.at(id), first, greedy);
+    };
+    hooks.settle = [this] {
+      // Flushes overwrite the residual rows, so they wait until every request has read its rows of the pass.
+      for (const uint64_t id : settle_) Flush(states_.at(id));
+      settle_.clear();
+    };
+    hooks.packed = [this](const std::vector<uint64_t>& ids, const std::vector<int>& rows, const std::vector<int>& tokens) {
+      Packed(ids, rows, tokens);
+    };
+    return hooks;
+  }
+  static std::string Check(const arcane::ServeRequest& r) {
+    if (r.draft_head != "64k" || r.draft_adapt != 0 || !(r.draft_q > 0))
+      return "batch speculation needs draft_head 64k, draft_adapt 0, and draft_q > 0";
+    return {};
+  }
+  float* Stacks(int slot) override { return stk_.at(size_t(slot)); }
+  float* Carry(int slot) override { return carry_.at(size_t(slot)); }
+  void Restored(int slot, std::optional<arcane::MtpHeld> held) override {
+    held_.at(size_t(slot)) = held;
+    closed_.at(size_t(slot)).reset();
+  }
+  std::optional<arcane::MtpHeld> Live(int slot, size_t cursor) const override {
+    for (const auto& [id, s] : states_)
+      if (s.slot == slot && s.Full() && s.have_carry && s.ctoks.empty() && cursor > 0 && s.mpos == int(cursor) - 1)
+        return arcane::MtpHeld{cursor};
+    return std::nullopt;
+  }
+  std::optional<arcane::MtpHeld> Settle(int slot, size_t logical) override {
+    const auto closed = std::exchange(closed_.at(size_t(slot)), std::nullopt);
+    held_.at(size_t(slot)).reset();
+    if (!closed || !closed->full) return std::nullopt;
+    const auto plan = arcane::MtpTailFlush(closed->mpos, closed->ctoks.size(), logical, kMaxRows,
+                                             engine_.StreamMtpRows(slot));
+    if (!plan) return std::nullopt;
+    engine_.SelectStream(slot);
+    if (plan->flush) engine_.Mtp(stk_[slot], closed->ctoks.data(), plan->flush, closed->mpos, false);
+    Copy(carry_[slot], stk_[slot] + size_t(plan->carry) * kWide, kWide);
+    held_.at(size_t(slot)) = arcane::MtpHeld{logical};
+    return held_[slot];
+  }
+
+ private:
+  // The verify rows of one step and what acceptance needs.
+  struct Proposal {
+    std::vector<int> input;  // the last emitted token, then the drafts
+    size_t base = 0;         // stream length before the verify rows
+    uint64_t next = 0;       // absolute position of the first verified token (keyed law)
+    bool consumed = false;   // drafting fed the pending pairs to the MTP
+    bool lookup = false;     // the drafts are copied history tokens
+  };
+  struct State {
+    int slot = 0, spec = 0, mpos = 0, replay = 0, lookup = 0, lookup_min = 8;
+    float draft_q = 0;
+    bool have_carry = false;
+    // Set when the draft depth bound reaches zero: later steps are plain rows, and packed rows skip the catch-up.
+    bool mtp_off = false;
+    // Catch-up counters: rows appended by packed passes, MTP flushes, and drafts of the first solo steps after them.
+    int packed_rows = 0, flushes = 0, resumed_steps = 0, resumed_proposed = 0, resumed_accepted = 0;
+    long proposed = 0, accepted = 0;  // all drafts of this request (ARCANE_SPEC_STATS)
+    arcane::DraftTally tally;       // counters by position and by token (draft_tally.h)
+    long steps = 0, lookup_steps = 0, lookup_proposed = 0, lookup_accepted = 0;
+    size_t cached = 0;
+    bool resumed = false;
+    size_t mtp_start = 0;
+    arcane::sampling::Options sampling;
+    // The prompt and the emitted tokens of a penalized request (sampling_penalty.h); inactive for neutral ones.
+    arcane::sampling::PenaltyHistory penalties;
+    Proposal proposal;
+    std::vector<int> ids, ctoks;
+    std::vector<int> stops;      // the request's stop IDs: no draft follows one (draft_stop.h)
+    arcane::LookupIndex history;  // prompt and emitted tokens (prompt lookup)
+    bool value = false;          // draft_value: chain length by expected tokens per ms
+    arcane::DraftCalibration greedy_cal, sampled_cal;
+    std::vector<int> buckets;    // margin buckets of the current proposal's drafts (value chains only)
+    size_t origin = 0;           // the prompt row at MTP position 0
+    bool continued = false;      // the warm-up continued restored MTP history (ARCANE_SPEC_STATS)
+    int mtp_restarts = 0;        // FitMtp restarts; the MTP history then starts after row 0
+    // ARCANE_DRAFT_CHAIN lead: the engine epoch of the first MTP pass launched for the next round (0: none), and
+    // the state it was launched from; GreedyDrafts takes its choice only when the state still matches.
+    uint64_t lead = 0;
+    int lead_mpos = 0;
+    size_t lead_base = 0;
+    std::vector<int> lead_ctoks;
+    // The MTP cache holds the pairs of every row from row 0 on (batch_mtp_history.h).
+    bool Full() const { return origin == 0 && !mtp_off && mtp_restarts == 0; }
+    // Structured output: the request's grammar (shared with the session), null for a request without one.
+    std::shared_ptr<arcane::Constraint> grammar;
+  };
+  // A closed request's MTP state, until its tail is saved or the slot opens again.
+  struct Closed {
+    int mpos = 0;
+    std::vector<int> ctoks;
+    bool full = false;
+  };
+  // Local (Halo-Management): the packed lead (PackedLead) and the chain states that its passes read.
+  struct PackedLeadEntry {
+    uint64_t id; int slot, mpos; size_t base; int restarts; std::vector<int> ctoks;
+  };
+  struct PackedLeadState {
+    uint64_t epoch = 0;  // the engine's PackedLeadMark; 0: no lead
+    std::vector<PackedLeadEntry> entries;  // ProposeAll's chains, in order
+  };
+  void Open(uint64_t id, int slot, const arcane::ServeRequest& r, size_t cached) {
+    State state;
+    // ARCANE_SPEC_SPAN: a request at spec 7 drafts up to span - 1 tokens in a solo step (spec_span.h).
+    state.slot = slot; state.spec = arcane::SpanDraftDepth(r.spec, engine_.SpanRows()); state.draft_q = float(r.draft_q); state.ids = r.ids; state.stops = r.stop_ids;
+    state.sampling = r.sampling;
+    state.penalties = arcane::sampling::RequestPenalties(r.ids, r.sampling, kVocab);
+    // The lookup copy depth maps as spec does: the serve default (7, server/backend.py LOOKUP_DEPTH) copies up to span - 1.
+    state.lookup = arcane::SpanDraftDepth(r.lookup, engine_.SpanRows()); state.lookup_min = r.lookup_min;
+    state.value = r.draft_value != 0;
+    state.tally.detail = r.draft_detail != 0;
+    state.grammar = r.grammar;
+    if (r.lookup) { state.history = arcane::LookupIndex(r.lookup_min); state.history.Append(r.ids); }
+    state.mtp_start = DraftWarmupStart(r.ids.size(), r.mtp_prefix);
+    const auto held = std::exchange(held_.at(size_t(slot)), std::nullopt);
+    closed_.at(size_t(slot)).reset();
+    if (arcane::MtpContinues(r, cached, held)) {
+      // The restore wrote the MTP history of the whole prefix and its carry: the warm-up continues from there.
+      state.mpos = held->Mpos();
+      state.have_carry = true;
+      state.continued = true;
+    } else {
+      // A restored target-only prefix starts a fresh MTP warm-up, as RunGen does after a restore.
+      if (cached) engine_.ResetMtp();
+      state.origin = std::max(cached, state.mtp_start);
+    }
+    state.cached = cached;
+    states_[id] = std::move(state);
+  }
+  void Copy(float* dst, const float* src, size_t count) {
+    HIP_OK(hipMemcpyAsync(dst, src, count * sizeof(float), hipMemcpyDeviceToDevice, 0));
+  }
+  // x4-tail: a joined launch warms once per grid chunk, from the launch start, so
+  // the MTP calls, positions and carry rows are those of the launches without joins (each held one grid chunk of
+  // warm-up rows at most).
+  void Chunk(State& s, size_t start, int rows, bool bulk) {
+    if (!bulk || rows <= engine_.PrefillRows()) return ChunkRows(s, start, rows, bulk, 0);
+    for (const auto& [offset, count] : arcane::PrefillGridPieces(rows, engine_.PrefillRows()))
+      ChunkRows(s, start + size_t(offset), count, bulk, offset);
+  }
+  // `offset`: the rows of the launch before `start` (the bulk stacks hold the whole launch).
+  void ChunkRows(State& s, size_t start, int rows, bool bulk, int offset) {
+    const int start_row = DraftWarmupRow(start, rows, s.mtp_start);
+    if (start_row >= rows) return;
+    float* stk = stk_[s.slot];
+    float* carry = carry_[s.slot];
+    const int warm_rows = rows - start_row;
+    float* source = engine_.H() + size_t(start_row) * kWide;
+    if (bulk) {
+      // A bulk chunk's stacks stay in the engine's padded buffer, not in H().
+      if (warm_rows > engine_.PrefillRows()) std::abort();  // PromptStacks() holds one grid chunk
+      engine_.CopyPrefillStacks(engine_.PromptStacks(), offset + start_row, warm_rows);
+      source = engine_.PromptStacks();
+    }
+    const int pairs = warm_rows - 1 + int(s.have_carry);
+    if (pairs > 0) FitMtp(s, pairs, 1);
+    // A long warm-up (a large or full MTP window) runs in one bulk pass (mtp_bulk.h); the 8-row loop is skipped.
+    const bool warmed = bulk && pairs > 0 &&
+        engine_.MtpWarm(s.have_carry ? carry : nullptr, source, s.ids.data() + start + start_row + (s.have_carry ? 0 : 1),
+                        pairs, s.mpos);
+    if (warmed) s.mpos += pairs;
+    for (int p = 0; p < pairs && !warmed; p += kMaxRows) {
+      const int count = std::min(kMaxRows, pairs - p);
+      const int first = p == 0 && s.have_carry ? 1 : 0;
+      if (first) Copy(stk, carry, kWide);
+      const int source_row = p - int(s.have_carry) + first;
+      if (count > first) Copy(stk + size_t(first) * kWide, source + size_t(source_row) * kWide, size_t(count - first) * kWide);
+      std::vector<int> tokens;
+      for (int j = 0; j < count; ++j) tokens.push_back(s.ids[start + start_row + p + j + (s.have_carry ? 0 : 1)]);
+      if (!bulk) Copy(carry, source + size_t(warm_rows - 1) * kWide, kWide);
+      engine_.Mtp(stk, tokens.data(), count, s.mpos, true);
+      s.mpos += count;
+    }
+    if (bulk || pairs == 0) Copy(carry, source + size_t(warm_rows - 1) * kWide, kWide);
+    s.have_carry = true;
+  }
+  void First(State& s, int token) {
+    Emit(s, std::span<const int>(&token, 1));
+    // Pending trunk stacks pair with the exact tokens that follow them.
+    Copy(stk_[s.slot], carry_[s.slot], kWide);
+    s.ctoks.clear();
+    s.replay = 0;
+  }
+  // Pending draft pairs: stk rows [0, ctoks.size()) hold trunk stacks; ctoks[i] is the token that followed row i.
+  // The last pending token is always the request's last emitted token.
+  // a slot's MTP cache may hold fewer positions than its context (MtpSlotRows). A step that would pass them
+  // restarts the MTP at position 0 (bounds.h MtpRestart); the pending pairs stay and start the new history.
+  // Chunk fits one launch of prefill rows after a restart, so a bounded slot must hold more than one launch, or
+  // MtpWarm exits the server.
+  static_assert(arcane::kMtpSlotOutputRows > arcane::kMaxPrefillLaunchRows);
+  void FitMtp(State& s, int catchup, int requested) {
+    if (!arcane::MtpRestart(s.mpos, catchup, requested, engine_.StreamMtpRows(s.slot))) return;
+    engine_.SelectStream(s.slot);
+    engine_.ResetMtp();
+    s.mpos = 0;
+    ++s.mtp_restarts;
+  }
+  void Pending(State& s, int last) {
+    if (s.mtp_off) return;
+    if (s.ctoks.empty()) s.ctoks = {last};
+    if (s.ctoks.back() != last || s.ctoks.size() > size_t(pend_cap_))
+      throw std::logic_error("speculative draft state does not match the emitted tokens");
+  }
+  // Feeds the oldest pending pairs to the MTP in passes of at most kMaxRows rows until at most `keep` pairs are
+  // pending, and moves the rest to rows 0.. of the stacks. The MTP takes kMaxRows rows per call; after a verify span
+  // past kMaxRows rows (ARCANE_SPEC_SPAN) more pairs are pending. Draft state only: the output does not change.
+  void Trim(State& s, size_t keep) {
+    if (s.mtp_off) return;
+    float* stk = stk_[s.slot];
+    for (const int n : arcane::SpanTrimPasses(int(s.ctoks.size()), int(keep))) {
+      FitMtp(s, n, 1);
+      engine_.SelectStream(s.slot);
+      engine_.Mtp(stk, s.ctoks.data(), n, s.mpos, false);
+      s.mpos += n;
+      ++s.flushes;
+      // Row by row, so a copy never overlaps its source (n >= 1).
+      for (size_t i = 0; i + size_t(n) < s.ctoks.size(); ++i) Copy(stk + i * kWide, stk + (i + size_t(n)) * kWide, kWide);
+      s.ctoks.erase(s.ctoks.begin(), s.ctoks.begin() + n);
+    }
+  }
+  std::optional<int> Commit(State& s, int last) {
+    Pending(s, last);
+    if (s.replay == 0) return std::nullopt;
+    const int token = engine_.Forward(&last, 1, s.replay, 1)[0];
+    s.replay = 0;
+    return token;
+  }
+  // Each packed row adds one pending pair. Nine pairs flush eight through the MTP, so the next solo step drafts
+  // from a current MTP cache; the newest pair stays pending as the draft input.
+  void Packed(const std::vector<uint64_t>& ids, const std::vector<int>& rows, const std::vector<int>& tokens) {
+    for (size_t i = 0; i < ids.size(); ++i) {
+      State& s = states_.at(ids[i]);
+      if (s.mtp_off) { Emit(s, std::span<const int>(&tokens[i], 1)); continue; }
+      Emit(s, std::span<const int>(&tokens[i], 1));
+      CopyRows(engine_, stk_[s.slot], int(s.ctoks.size()), rows[i], 1);
+      s.ctoks.push_back(tokens[i]);
+      ++s.packed_rows;
+      s.resumed = true;
+    }
+    // Flushes overwrite the residual rows, so they run after every row of the pass is copied.
+    for (const uint64_t id : ids) Flush(states_.at(id));
+  }
+  // Tokens the request emitted, in order. A stop inside a verified span only ends the request, so the extra
+  // history entries are never read.
+  static void Emit(State& s, std::span<const int> tokens) {
+    if (s.lookup) s.history.Append(tokens);
+    if (s.penalties.Active())
+      for (const int token : tokens) s.penalties.Add(token);
+  }
+  // The copied continuation of the longest earlier match of the history suffix (draft_policy.h).
+  std::vector<int> Lookup(const State& s, int depth) const {
+    if (!s.lookup || depth < 2) return {};
+    return s.history.Draft(std::min(s.lookup, depth));
+  }
+  void Flush(State& s) {
+    if (s.mtp_off || s.ctoks.size() <= size_t(kMaxRows)) return;
+    // More than kMaxRows + 1 pairs only after a verify span past kMaxRows rows (ARCANE_SPEC_SPAN).
+    if (s.ctoks.size() > size_t(kMaxRows) + 1) return Trim(s, s.ctoks.size() - kMaxRows);
+    FitMtp(s, kMaxRows, 1);
+    engine_.SelectStream(s.slot);
+    float* stk = stk_[s.slot];
+    engine_.Mtp(stk, s.ctoks.data(), kMaxRows, s.mpos, false);
+    s.mpos += kMaxRows;
+    ++s.flushes;
+    Copy(stk, stk + size_t(kMaxRows) * kWide, kWide);
+    s.ctoks = {s.ctoks.back()};
+  }
+  // A solo step is one proposal, one verify pass of its own rows, and one acceptance (G6a). Packed verification
+  // (G6d) runs the same Propose and Accept around one shared pass, so both apply the same policy.
+  std::vector<int> Solo(State& s, int last, size_t remaining, uint64_t next) {
+    const auto input = Propose(s, last, remaining, next, s.spec);
+    // Keep single-stream verify spans (R = 1..SpanRows()) on the fast Engine::Forward path (A2-F4).
+    engine_.SelectStream(s.slot);
+    const auto greedy = engine_.Forward(input.data(), int(input.size()), s.replay, 1);
+    auto output = Accept(s, 0, greedy);
+    if (s.resumed && s.proposal.consumed) {
+      ++s.resumed_steps;
+      s.resumed_proposed += int(input.size()) - 1;
+      s.resumed_accepted += int(output.size()) - 1;
+      if (s.resumed_steps % 8 == 0) s.resumed = false;
+    }
+    s.lead = 0;
+    if (engine_.DraftLead()) Lead(s);
+    return output;
+  }
+  // ARCANE_DRAFT_CHAIN lead: launches the first MTP pass of the next greedy Propose now (the step's tokens go to
+  // the server while it runs). The same checks as Propose: Pending holds (ctoks end with the last token), FitMtp,
+  // the depth bound. The pass writes the MTP cache rows of the pending pairs, as the next Propose would; its choice
+  // and its last stack (stk row kMaxRows) wait for GreedyDrafts. A step that never comes leaves only those rows.
+  void Lead(State& s) {
+    if (s.mtp_off || s.spec <= 0 || s.sampling.HostDraw() || !s.proposal.consumed || s.ctoks.empty() ||
+        s.ctoks.size() > size_t(kMaxRows))
+      return;
+    const int rc = int(s.ctoks.size());
+    FitMtp(s, rc, std::max(s.spec, s.lookup));
+    const int bound = BoundedDraftDepth(std::max(s.spec, s.lookup), engine_.Context(), int(engine_.Length()), s.mpos,
+                                        rc, engine_.StreamMtpRows(s.slot));
+    if (bound <= 0) return;
+    engine_.SelectStream(s.slot);
+    float* stk = stk_[s.slot];
+    engine_.Mtp(stk, s.ctoks.data(), rc, s.mpos, true, false, stk + size_t(kMaxRows) * kWide);
+    s.lead = engine_.LeadEpoch();
+    s.lead_mpos = s.mpos;
+    s.lead_base = engine_.Length();
+    s.lead_ctoks = s.ctoks;
+  }
+  // Local (Halo-Management, 2026-12-06), ARCANE_HALO_PACKED_LEAD (default on; 0 turns it off): the packed form of
+  // Lead. At the end of a packed verify step (after settle and the events) it launches the next ProposeAll's catch-up
+  // passes without a host wait, so they run while the server handles the step. It applies ProposeAll's own chain
+  // filter (no sampling, MTP on, more than one token left, no MTP restart, a positive depth bound) and its own pass
+  // grouping (chains in order, at most kMaxRows rows per pass), so each pass is the exact MtpSpans call that
+  // ProposeAll would make. Each pass copies its spans' last stacks to stk row kMaxRows (as ProposeAll does) and its
+  // choices to pinned memory. ProposeAll takes the lead only when its chain list is the same requests in the same
+  // order, each with the same slot, mpos, pending pairs, stream length and MTP restarts; then mpos advances there,
+  // as after its own pass. Otherwise the lead is discarded: it wrote only (a) MTP cache rows at positions
+  // [mpos, mpos + rc), which hold no committed history (the host's mpos did not move, every later MTP call for the
+  // slot starts at mpos or earlier and writes its rows before any row reads them, and a saved state keeps rows
+  // [0, mpos) only: ConversationStateIO, MtpTailFlush), and (b) stk row kMaxRows, which is chain scratch that every
+  // reader writes first (ProposeAll, GreedyDrafts; the solo lead's stale epoch is cleared below). Pending stacks (stk
+  // rows [0, rc)) and the carry are only read. So a discarded lead changes no state that is read or saved.
+  void PackedLead(const std::vector<uint64_t>& ids, const std::vector<size_t>& remaining) {
+    packed_lead_ = {};
+    if (!engine_.PackedLeadReady()) return;
+    PackedLeadState lead;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const auto it = states_.find(ids[i]);
+      if (it == states_.end()) continue;
+      State& s = it->second;
+      // ProposeAll's chain filter (cap is not known yet: a chain with no cap next round only fails the match).
+      if (s.sampling.HostDraw() || s.mtp_off || remaining[i] <= 1) continue;
+      // Pending, Trim and FitMtp must be no-ops for this state, so that ProposeAll's chain sees it unchanged.
+      if (s.ctoks.empty() || s.ctoks.size() > size_t(kMaxRows)) return;
+      const int rc = int(s.ctoks.size());
+      if (arcane::MtpRestart(s.mpos, rc, std::max(s.spec, s.lookup), engine_.StreamMtpRows(s.slot))) return;
+      engine_.SelectStream(s.slot);
+      const size_t base = engine_.Length();
+      const int limit = BoundedDraftDepth(std::max(s.spec, s.lookup), engine_.Context(), int(base), s.mpos, rc,
+                                          engine_.StreamMtpRows(s.slot));
+      if (limit <= 0) continue;
+      lead.entries.push_back({ids[i], s.slot, s.mpos, base, s.mtp_restarts, s.ctoks});
+    }
+    if (lead.entries.empty()) return;
+    // ProposeAll's catch-up passes, launched without a wait. A refused pass (MtpSpans checks before any launch) drops
+    // the lead and leaves the error to ProposeAll's own identical call; a device error exits (HIP_OK) as anywhere.
+    DraftChoice* const pinned = engine_.PackedLeadChoices();
+    try {
+      for (size_t begin = 0; begin < lead.entries.size();) {
+        std::vector<Engine::MtpSpan> spans;
+        std::vector<int> offsets;
+        size_t end = begin;
+        int rows = 0;
+        for (; end < lead.entries.size() && rows + int(lead.entries[end].ctoks.size()) <= kMaxRows; ++end) {
+          const auto& e = lead.entries[end];
+          offsets.push_back(rows);
+          rows += int(e.ctoks.size());
+          spans.push_back({e.slot, stk_[e.slot], e.ctoks, e.mpos, true});
+        }
+        engine_.MtpSpans(spans, pinned + begin);
+        for (size_t k = begin; k < end; ++k) {
+          const auto& e = lead.entries[k];
+          CopyRows(engine_, stk_[e.slot], kMaxRows, offsets[k - begin] + int(e.ctoks.size()) - 1, 1);
+          // stk row kMaxRows now holds this lead's stack: a solo lead from before cannot be taken any more.
+          states_.at(e.id).lead = 0;
+        }
+        begin = end;
+      }
+    } catch (const std::logic_error&) {
+      return;
+    }
+    lead.epoch = engine_.PackedLeadMark();
+    ++lead_launched_;
+    packed_lead_ = std::move(lead);
+  }
+  // The packed lead's chain list equals ProposeAll's: the same requests in the same order (so the same pass grouping),
+  // each with the slot, mpos, pending pairs, stream length and MTP restarts that the lead's passes read.
+  template <class Chains>
+  bool PackedLeadMatches(const PackedLeadState& lead, const Chains& chains, const std::vector<uint64_t>& ids) {
+    if (lead.epoch != engine_.PackedLeadEpoch() || lead.entries.size() != chains.size()) return false;
+    for (size_t k = 0; k < chains.size(); ++k) {
+      const auto& e = lead.entries[k];
+      const State& s = *chains[k].s;
+      if (e.id != ids[chains[k].index] || e.slot != s.slot || e.mpos != s.mpos || e.base != s.proposal.base ||
+          e.restarts != s.mtp_restarts || e.ctoks != s.ctoks || chains[k].rc != int(e.ctoks.size()))
+        return false;
+    }
+    return true;
+  }
+  // Draft head pass counters: the host time of one head call, where the call already returns host values
+  // (the choice and the margin), so these reads add no wait. Counters only.
+  static double HeadMs(std::chrono::steady_clock::time_point since) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count();
+  }
+  template <class F>
+  decltype(auto) Timed(State& s, F&& call) {
+    struct Pass {
+      arcane::DraftTally& tally; std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+      ~Pass() { tally.Pass(HeadMs(since)); }
+    } pass{s.tally};
+    return call();
+  }
+  // One pass for several requests: each takes an equal share of its time, so the shares add up to the pass time.
+  template <class Members, class F>
+  decltype(auto) TimedShared(Members& members, size_t begin, size_t end, F&& call) {
+    struct Pass {
+      Members& members; size_t begin, end; std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+      ~Pass() {
+        const double share = HeadMs(since) / double(std::max<size_t>(end - begin, 1));
+        for (size_t i = begin; i < end; ++i) Tally(members[i]).Pass(share);
+      }
+      static arcane::DraftTally& Tally(typename Members::value_type& m) {
+        if constexpr (std::is_pointer_v<typename Members::value_type>) return m->s->tally; else return m.s->tally;
+      }
+    } pass{members, begin, end};
+    return call();
+  }
+  template <class Members, class F>
+  decltype(auto) TimedShared(Members& members, F&& call) { return TimedShared(members, 0, members.size(), call); }
+  // Drafts up to `cap` tokens (bounded as serial generation bounds them) and returns the verify rows: the
+  // last emitted token, then the drafts. Mirrors one greedy RunGen iteration (lookup, overlap, and head_auto
+  // off) or SampledGeneration::Serial and Step (without lookup or snapshots).
+  std::vector<int> Propose(State& s, int last, size_t remaining, uint64_t next, int cap) {
+    Pending(s, last);
+    Trim(s, kMaxRows);
+    s.buckets.clear();
+    Proposal p;
+    p.input = {last};
+    p.base = engine_.Length();
+    p.next = next;
+    if (!s.mtp_off) {
+      // A penalized greedy request drafts as a sampled one: its target token comes from the host's row.
+      const bool sampled = s.sampling.HostDraw();
+      FitMtp(s, int(s.ctoks.size()), std::max(s.spec, s.lookup));
+      const int bound = BoundedDraftDepth(std::max(s.spec, s.lookup), engine_.Context(), int(p.base), s.mpos,
+                                          int(s.ctoks.size()), engine_.StreamMtpRows(s.slot));
+      const int limit = sampled ? std::min(bound, int(remaining) - 1) : bound;
+      // Greedy drafts stop at the token limit too: the step commits at most drafts + 1 tokens.
+      const int room = arcane::DraftRoom(remaining);
+      if (limit <= 0) s.mtp_off = true;
+      else if (cap > 0) {
+        const int depth = std::min({s.spec, limit, cap, room});
+        const int copy_depth = std::min({std::max(s.spec, s.lookup), limit, cap, room});
+        if (s.lookup && (s.history.Empty() || s.history.Back() != last))
+          throw std::logic_error("lookup history does not match the emitted tokens");
+        auto drafts = sampled ? SampledDrafts(s, depth, copy_depth, next, p.lookup)
+                              : GreedyDrafts(s, depth, copy_depth, p.lookup);
+        if (s.grammar) CutConstrained(s, drafts);
+        p.input.insert(p.input.end(), drafts.begin(), drafts.end());
+        p.consumed = true;
+      }
+    }
+    ++s.steps;
+    if (p.lookup) { ++s.lookup_steps; s.lookup_proposed += int(p.input.size()) - 1; }
+    s.proposal = p;
+    return p.input;
+  }
+  // Propose for several requests with grouped MTP passes: one pass for every greedy request's catch-up rows (split
+  // when they exceed eight rows), then one pass per chain level for the requests whose chain continues. The policy
+  // per request is GreedyDrafts' (lookup, draft_q or draft_value). Sampled requests propose alone.
+  std::vector<arcane::VerifySpan> ProposeAll(const std::vector<uint64_t>& ids, const std::vector<int>& last,
+                                               const std::vector<size_t>& remaining,
+                                               const std::vector<uint64_t>& position, const std::vector<int>& cap) {
+    struct Chain {
+      State* s; size_t index; int rc = 0, depth = 0, copy_depth = 0, offset = 0, limit = 0, room = 0, cap = 0;
+      std::vector<int> drafts; float margin = 0, q = 1; arcane::DraftValue value; bool open = true;
+    };
+    std::vector<arcane::VerifySpan> out(ids.size());
+    std::vector<Chain> chains;
+    bool chains_done = false;  // the packed lead ran the catch-up passes
+    for (size_t i = 0; i < ids.size(); ++i) {
+      State& s = states_.at(ids[i]);
+      engine_.SelectStream(s.slot);
+      if (s.sampling.HostDraw() || s.mtp_off || cap[i] <= 0 || remaining[i] <= 1) {
+        out[i] = {s.slot, Propose(s, last[i], remaining[i], position[i], cap[i]), s.replay, 1};
+        continue;
+      }
+      Pending(s, last[i]);
+      Trim(s, kMaxRows);
+      s.buckets.clear();
+      Proposal p;
+      p.input = {last[i]};
+      p.base = engine_.Length();
+      p.next = position[i];
+      s.proposal = p;
+      FitMtp(s, int(s.ctoks.size()), std::max(s.spec, s.lookup));
+      const int limit = BoundedDraftDepth(std::max(s.spec, s.lookup), engine_.Context(), int(p.base), s.mpos,
+                                          int(s.ctoks.size()), engine_.StreamMtpRows(s.slot));
+      if (limit <= 0) {
+        s.mtp_off = true;
+        ++s.steps;
+        out[i] = {s.slot, p.input, s.replay, 1};
+        continue;
+      }
+      if (s.lookup && (s.history.Empty() || s.history.Back() != last[i]))
+        throw std::logic_error("lookup history does not match the emitted tokens");
+      Chain c{&s, i};
+      c.rc = int(s.ctoks.size());
+      const int room = arcane::DraftRoom(remaining[i]);
+      c.limit = limit; c.room = room; c.cap = cap[i];
+      c.depth = std::min({s.spec, limit, cap[i], room});
+      c.copy_depth = std::min({std::max(s.spec, s.lookup), limit, cap[i], room});
+      chains.push_back(std::move(c));
+    }
+    // Local (Halo-Management): the packed lead (PackedLead) ran these exact catch-up passes if its chain list matches.
+    // It is consumed or dropped here either way; a dropped lead is redone below by the same passes.
+    if (const PackedLeadState lead = std::exchange(packed_lead_, PackedLeadState{}); lead.epoch != 0) {
+      if (PackedLeadMatches(lead, chains, ids)) {
+        ++lead_used_;
+        TimedShared(chains, [&] { engine_.PackedLeadWait(lead.epoch); });
+        const DraftChoice* const pinned = engine_.PackedLeadChoices();
+        for (size_t k = 0; k < chains.size(); ++k) {
+          Chain& c = chains[k];
+          c.drafts = {pinned[k].token};
+          c.margin = pinned[k].margin;
+          c.s->mpos += c.rc;  // the lead already copied the last stack to stk row kMaxRows
+        }
+        chains_done = true;
+      } else {
+        ++lead_discarded_;
+      }
+    }
+    // Catch-up rows, packed into passes of at most eight rows.
+    for (size_t begin = 0; !chains_done && begin < chains.size();) {
+      std::vector<Engine::MtpSpan> spans;
+      size_t end = begin;
+      int rows = 0;
+      for (; end < chains.size() && rows + chains[end].rc <= kMaxRows; ++end) {
+        State& s = *chains[end].s;
+        chains[end].offset = rows;
+        rows += chains[end].rc;
+        spans.push_back({s.slot, stk_[s.slot], s.ctoks, s.mpos, true});
+      }
+      const auto choices = TimedShared(chains, begin, end, [&] { return engine_.MtpSpans(spans); });
+      for (size_t k = begin; k < end; ++k) {
+        Chain& c = chains[k];
+        c.drafts = {choices[k - begin].token};
+        c.margin = choices[k - begin].margin;
+        c.s->mpos += c.rc;
+        CopyRows(engine_, stk_[c.s->slot], kMaxRows, c.offset + c.rc - 1, 1);
+      }
+      begin = end;
+    }
+    // Local (Halo-Management, 2026-12-06): regroup the row caps now that every chain's first draft is known. The
+    // session hands out its spare rows in equal shares (DraftCapsGrouped); here a request whose history copy agrees
+    // with its first draft takes rows first (DraftCapsFor), as before, but only a copy that will be proposed counts.
+    // Before, a copy candidate took every spare row before this check, and its peer got none (29% of 2-way rounds
+    // drafted nothing for one request, measured live). Caps change drafts only, never output.
+    std::vector<bool> zero_cap(chains.size(), false);
+    if (regroup_caps_ && chains.size() > 1) {
+      int budget = 0;
+      std::vector<int> want(chains.size(), 0);
+      for (size_t k = 0; k < chains.size(); ++k) {
+        Chain& c = chains[k];
+        budget += c.cap;
+        const auto copied = Lookup(*c.s, std::min({std::max(c.s->spec, c.s->lookup), c.limit, c.room, kMaxRows - 1}));
+        if (copied.size() > 1 && copied.front() == c.drafts.front()) want[k] = int(copied.size());
+      }
+      const auto caps = arcane::DraftCapsFor(std::vector<bool>(chains.size(), true), want,
+                                               budget + int(chains.size()), regroup_turn_++);
+      for (size_t k = 0; k < chains.size(); ++k) {
+        Chain& c = chains[k];
+        State& s = *c.s;
+        c.cap = caps[k];
+        c.depth = std::min({s.spec, c.limit, c.cap, c.room});
+        c.copy_depth = std::min({std::max(s.spec, s.lookup), c.limit, c.cap, c.room});
+        zero_cap[k] = c.cap <= 0;
+      }
+    }
+    // First draft: lookup, then the chain policy decides whether the chain continues.
+    for (size_t k = 0; k < chains.size(); ++k) {
+      Chain& c = chains[k];
+      State& s = *c.s;
+      if (zero_cap[k]) { c.drafts.clear(); c.open = false; continue; }
+      auto copied = Lookup(s, c.copy_depth);
+      Proposal& p = s.proposal;
+      if (copied.size() > 1 && copied.front() == c.drafts.front()) {
+        p.lookup = true;
+        c.drafts = copied;
+        arcane::TrimDrafts(c.drafts, s.stops, c.copy_depth);
+        c.open = false;
+      } else if (s.value) {
+        const int bucket = arcane::DraftMarginBucket(c.margin);
+        const float pk = s.greedy_cal.P(bucket);
+        if (!c.value.Keep(costs_, pk)) { c.drafts.clear(); c.open = false; }
+        else {
+          c.value.Add(pk);
+          s.buckets.push_back(bucket);
+          c.open = c.depth > 1 && c.value.Try(costs_, s.greedy_cal.Mean());
+        }
+      } else {
+        c.q = DraftAcceptProb(c.margin);
+        c.open = c.depth > 1 && c.q * engine_.DraftPrior() >= s.draft_q;
+      }
+      // No chain call follows a stop ID.
+      if (!p.lookup && !c.drafts.empty() && arcane::IsStopToken(s.stops, c.drafts.front())) c.open = false;
+    }
+    // Chain levels: one pass per level over the requests whose chain continues.
+    for (int k = 1;; ++k) {
+      std::vector<Chain*> level;
+      std::vector<Engine::MtpSpan> spans;
+      for (Chain& c : chains)
+        if (c.open) {
+          level.push_back(&c);
+          spans.push_back({c.s->slot, stk_[c.s->slot] + size_t(kMaxRows) * kWide, {c.drafts.back()},
+                           c.s->mpos + k - 1, true});
+        }
+      if (level.empty()) break;
+      const auto choices = TimedShared(level, [&] { return engine_.MtpSpans(spans); });
+      for (size_t j = 0; j < level.size(); ++j) {
+        Chain& c = *level[j];
+        State& s = *c.s;
+        CopyRows(engine_, stk_[s.slot], kMaxRows, int(j), 1);
+        const int next = choices[j].token;
+        const float margin = choices[j].margin;
+        bool keep;
+        if (s.value) {
+          const int bucket = arcane::DraftMarginBucket(margin);
+          const float pk = s.greedy_cal.P(bucket);
+          keep = c.value.Keep(costs_, pk);
+          if (keep) {
+            c.value.Add(pk);
+            s.buckets.push_back(bucket);
+          }
+          c.open = keep && k + 1 < c.depth && c.value.Try(costs_, s.greedy_cal.Mean());
+        } else {
+          c.q *= DraftAcceptProb(margin);
+          keep = c.q >= s.draft_q;
+          c.open = keep && k + 1 < c.depth && c.q * engine_.DraftPrior() >= s.draft_q;
+        }
+        if (keep) c.drafts.push_back(next);
+        else c.open = false;
+        if (keep && arcane::IsStopToken(s.stops, next)) c.open = false;
+      }
+    }
+    for (Chain& c : chains) {
+      State& s = *c.s;
+      Proposal& p = s.proposal;
+      if (s.grammar) CutConstrained(s, c.drafts);
+      p.input.insert(p.input.end(), c.drafts.begin(), c.drafts.end());
+      p.consumed = true;
+      ++s.steps;
+      if (p.lookup) { ++s.lookup_steps; s.lookup_proposed += int(p.input.size()) - 1; }
+      out[c.index] = {s.slot, p.input, s.replay, 1};
+    }
+    return out;
+  }
+  // As RunGen with --lookup: a copied chain replaces the MTP chain when the MTP's first draft agrees with it.
+  std::vector<int> GreedyDrafts(State& s, int depth, int copy_depth, bool& lookup) {
+    float* stk = stk_[s.slot];
+    const int rc = int(s.ctoks.size());
+    // ARCANE_DRAFT_CHAIN lead: the pass already ran for this exact state; take its choice (and its kept stack).
+    const uint64_t epoch = std::exchange(s.lead, 0);
+    const bool led = epoch != 0 && epoch == engine_.LeadEpoch() && s.lead_mpos == s.mpos &&
+                     s.lead_base == engine_.Length() && s.lead_ctoks == s.ctoks;
+    std::vector<int> drafts{led ? Timed(s, [&] { return engine_.MtpLeadWait(epoch).token; })
+                                : Timed(s, [&] { return engine_.Mtp(stk, s.ctoks.data(), rc, s.mpos, true, false); })[rc - 1]};
+    s.mpos += rc;
+    auto copied = Lookup(s, copy_depth);
+    if (copied.size() > 1 && copied.front() == drafts.front()) {
+      lookup = true;
+      arcane::TrimDrafts(copied, s.stops, copy_depth);
+      return copied;
+    }
+    if (depth <= 0) return {};
+    const auto chain = [&](int k, const int* previous) {
+      const bool kept = led && k == 1;  // the lead copied its last stack to stk row kMaxRows; H() is scratch since
+      if (!kept) CopyRows(engine_, stk, kMaxRows, k == 1 ? rc - 1 : 0, 1);
+      return Timed(s, [&] { return engine_.Mtp(stk + size_t(kMaxRows) * kWide, previous, 1, s.mpos + k - 1, true, false); })[0];
+    };
+    if (s.value)
+      return ValueChain(s, s.greedy_cal, drafts.front(), engine_.DraftMargin(), depth, [&](int k, int previous) {
+        const int next = chain(k, &previous);
+        return std::pair<int, float>{next, engine_.DraftMargin()};
+      });
+    float q = DraftAcceptProb(engine_.DraftMargin());
+    for (int k = 1; k < depth; ++k) {
+      if (q * engine_.DraftPrior() < s.draft_q || arcane::IsStopToken(s.stops, drafts.back())) break;
+      const int next = chain(k, &drafts.back());
+      q *= DraftAcceptProb(engine_.DraftMargin());
+      if (q < s.draft_q) break;
+      drafts.push_back(next);
+    }
+    return drafts;
+  }
+  // A copied chain replaces the MTP chain when the MTP's keyed first draw agrees with it, as for greedy. Keyed
+  // acceptance emits the target's own draws, so the choice of drafts changes speed only (an unchecked copy was
+  // 9% slower on sampled code).
+  std::vector<int> SampledDrafts(State& s, int depth, int copy_depth, uint64_t next, bool& lookup) {
+    float* stk = stk_[s.slot];
+    const int rows = int(s.ctoks.size());
+    auto copied = Lookup(s, copy_depth);
+    Timed(s, [&] { engine_.Mtp(stk, s.ctoks.data(), rows, s.mpos, true); });
+    s.mpos += rows;
+    // A penalized draft sees the emitted tokens and the drafts before it, as its verify row does (chain.Add).
+    arcane::sampling::ProvisionalTokens chain(s.penalties);
+    const auto draw = [&](const std::vector<float>& logits, const std::vector<int>& mapping, uint64_t position) {
+      return arcane::sampling::Draw(logits, s.sampling, s.penalties, position, mapping);
+    };
+    const auto [first_logits, first_mapping] = engine_.DraftLogits(rows);
+    std::vector<int> drafts{draw(first_logits, first_mapping, next)};
+    if (copied.size() > 1 && copied.front() == drafts.front()) {
+      lookup = true;
+      arcane::TrimDrafts(copied, s.stops, copy_depth);
+      return copied;
+    }
+    if (s.value)
+      return ValueChain(s, s.sampled_cal, drafts.front(), SampledRawMargin(first_logits), depth, [&](int k, int previous) {
+        CopyRows(engine_, stk, kMaxRows, k == 1 ? rows - 1 : 0, 1);
+        Timed(s, [&] { engine_.Mtp(stk + size_t(kMaxRows) * kWide, &previous, 1, s.mpos + k - 1); });
+        chain.Add(previous);
+        const auto [logits, mapping] = engine_.DraftLogits(1);
+        return std::pair<int, float>{draw(logits, mapping, next + uint64_t(k)), SampledRawMargin(logits)};
+      });
+    float confidence = SampledDepthConfidence(SampledRawMargin(first_logits));
+    for (int k = 1; k < depth; ++k) {
+      if (confidence * 0.75f < s.draft_q || arcane::IsStopToken(s.stops, drafts.back())) break;
+      CopyRows(engine_, stk, kMaxRows, k == 1 ? rows - 1 : 0, 1);
+      Timed(s, [&] { engine_.Mtp(stk + size_t(kMaxRows) * kWide, &drafts.back(), 1, s.mpos + k - 1); });
+      const auto [logits, mapping] = engine_.DraftLogits(1);
+      confidence *= SampledDepthConfidence(SampledRawMargin(logits));
+      if (confidence < s.draft_q) break;
+      chain.Add(drafts.back());
+      drafts.push_back(draw(logits, mapping, next + drafts.size()));
+    }
+    return drafts;
+  }
+  // Value-aware chain (draft_value.h): keep each computed draft while it pays for its verify row, and compute the
+  // next one while its expected acceptance (the request's recent mean) pays for the MTP call and the row.
+  // `next(k, previous)` computes draft k from draft k - 1 and returns it with its MTP margin.
+  template <class Next>
+  std::vector<int> ValueChain(State& s, const arcane::DraftCalibration& cal, int first, float margin, int depth,
+                              Next next) {
+    arcane::DraftValue value;
+    std::vector<int> drafts;
+    int token = first;
+    for (int k = 0;;) {
+      const int bucket = arcane::DraftMarginBucket(margin);
+      const float p = cal.P(bucket);
+      if (!value.Keep(costs_, p)) break;
+      value.Add(p);
+      drafts.push_back(token);
+      s.buckets.push_back(bucket);
+      if (++k >= depth || arcane::IsStopToken(s.stops, token) || !value.Try(costs_, cal.Mean())) break;
+      std::tie(token, margin) = next(k, drafts.back());
+    }
+    return drafts;
+  }
+  // Structured output: a draft that the grammar refuses never equals a masked target, so the chain stops before it
+  // (the pass has fewer rows; no output changes). A value chain's margin buckets follow its drafts.
+  static void CutConstrained(State& s, std::vector<int>& drafts) {
+    arcane::CutDrafts(*s.grammar, drafts);
+    if (s.buckets.size() > drafts.size()) s.buckets.resize(drafts.size());
+  }
+  // Verifies the proposal against its rows [first, first + rows) of the last pass. Greedy accepts the matching
+  // prefix; sampled accepts a draft only when it equals the target's own keyed draw. The emitted tokens are
+  // always the target's. A proposal without drafts appends its row as a pending pair (call Flush after the pass).
+  std::vector<int> Accept(State& s, int first, std::span<const int> greedy) {
+    const Proposal& p = s.proposal;
+    const int depth = int(p.input.size()) - 1;
+    if (greedy.size() < p.input.size()) throw std::runtime_error("verify pass returned too few rows");
+    std::vector<float> logits;
+    const bool sampled = s.sampling.HostDraw();
+    if (sampled) logits = engine_.CopyLogits(depth + 1, first);
+    const size_t vocab = size_t(engine_.Vocabulary());
+    std::vector<int> verified;
+    if (s.grammar) {
+      // Structured output: the masked targets (constraint.h), committed to the grammar.
+      verified = arcane::AcceptRows(s.grammar.get(), p.input, greedy, s.sampling, p.next, logits, vocab,
+                                      [&](int row) { return engine_.CopyLogits(1, first + row); }, &s.penalties);
+    } else {
+      // The penalties of row r see the drafts before r (MatchAccept), as a run without drafts would see them.
+      verified = arcane::sampling::MatchAccept(
+          std::span<const int>(p.input).subspan(1), &s.penalties, [&](size_t row) {
+            return sampled ? arcane::sampling::Draw(std::span<const float>(logits).subspan(row * vocab, vocab),
+                                                      s.sampling, s.penalties, p.next + row)
+                           : greedy[row];
+          });
+    }
+    const int accepted = int(verified.size()) - 1;
+    engine_.SelectStream(s.slot);
+    if (depth > 0) engine_.Truncate(p.base + accepted + 1);
+    s.replay = accepted;
+    s.proposed += depth;
+    s.accepted += accepted;
+    s.tally.Round(std::span<const int>(p.input).subspan(1), accepted, verified.back(), p.lookup);
+    if (p.lookup) s.lookup_accepted += accepted;
+    if (s.value && !p.lookup && depth > 0) (sampled ? s.sampled_cal : s.greedy_cal).Observe(s.buckets, depth, accepted);
+    Emit(s, verified);
+    if (s.mtp_off) return verified;
+    if (p.consumed) {
+      CopyRows(engine_, stk_[s.slot], 0, first, accepted + 1);
+      s.ctoks = verified;
+    } else {
+      CopyRows(engine_, stk_[s.slot], int(s.ctoks.size()), first, 1);
+      s.ctoks.push_back(verified.front());
+      ++s.packed_rows;
+      s.resumed = true;
+    }
+    return verified;
+  }
+  Engine& engine_;
+  const arcane::DraftCosts costs_ = arcane::DraftCosts::Default();
+  // Pending pairs a slot may hold (Pending), and the rows of its stacks: kMaxRows pairs and the chain row on the
+  // trunk path. With a verify span (ARCANE_SPEC_SPAN) one solo step leaves up to span pairs, and a packed pass
+  // adds one more before Flush, so the stacks hold kPackedRows pairs and the chain row.
+  const int pend_cap_ = arcane::SpecSpanOn() ? kPackedRows : kMaxRows;
+  const int stk_rows_ = pend_cap_ + 1;
+  std::array<float*, kMaxRows> stk_{}, carry_{};
+  // For each slot: the MTP history that its MTP cache and carry hold, and a closed request's pending pairs.
+  std::array<std::optional<arcane::MtpHeld>, kMaxRows> held_{};
+  std::array<std::optional<Closed>, kMaxRows> closed_{};
+  std::map<uint64_t, State> states_;
+  // ARCANE_DRAFT_REGROUP=0 turns off the cap regroup in ProposeAll (local Halo-Management fix; default on).
+  // Read through the switch registry (engine/switches.h): serve passes only registered switches to the engine.
+  bool regroup_caps_ = [] { const char* v = arcane::SwitchText("ARCANE_DRAFT_REGROUP"); return !(v && std::string(v) == "0"); }();
+  uint64_t regroup_turn_ = 0;
+  std::vector<uint64_t> settle_;
+  // ARCANE_HALO_PACKED_LEAD=0 turns off the packed lead (PackedLead; local Halo-Management change; default on).
+  const bool packed_lead_on_ = [] {
+    const char* v = arcane::SwitchText("ARCANE_HALO_PACKED_LEAD");
+    return !(v && std::string(v) == "0");
+  }();
+  PackedLeadState packed_lead_;
+  long lead_launched_ = 0, lead_used_ = 0, lead_discarded_ = 0;  // ARCANE_SPEC_STATS spec_packed_lead
+};
+
+// The disk tier's stop rule (kStateFlushSeconds, KeepRunningOnTerm): engine/serve/state_stop.h.
+// The disk tier's options: the directory names the state epoch, the checkpoint and every state-changing setting.
+inline arcane::StateDiskOptions BatchStateDiskOptions(const std::string& checkpoint, const std::string& dir, int gib,
+                                                        int prefill_rows, bool vision, int write_gib_per_day,
+                                                        int mtp_rows, int write_delay_ms = 0, bool ladder = false) {
+  // The state epoch (state_epoch.h): stamped into the binary by the build. An unstamped binary uses its own sha256.
+  const std::string binary = arcane::FileSha256("/proc/self/exe");
+  if (binary.empty()) throw std::runtime_error("state disk: cannot read the engine binary");
+  bool stamped = false;
+  const std::string epoch = arcane::StateEpoch(binary, &stamped);
+  auto settings = arcane::BatchStateDiskSettings(checkpoint, prefill_rows, vision, mtp_rows,
+                                                   arcane::SwitchEnvironment());
+  // The same-second proof's states have their own folder; the default identity does not change.
+  if (write_delay_ms) settings.push_back("write_delay_ms=" + std::to_string(write_delay_ms));
+  const auto identity = arcane::StateDiskIdentityFor(epoch, arcane::CheckpointSha256(checkpoint), settings);
+  std::fprintf(stderr, "state_disk epoch source=%s epoch=%s\n", stamped ? "stamped" : "binary", epoch.substr(0, 16).c_str());
+  arcane::StateDiskOptions options;
+  options.root = dir;
+  options.identity = identity.sha;
+  options.directory = identity.directory;
+  options.budget = uint64_t(gib) << 30;
+  options.write_per_day = uint64_t(write_gib_per_day) << 30;
+  options.write_delay_ms = unsigned(std::max(write_delay_ms, 0));
+  options.ladder = ladder;
+  return options;
+}
+
+// The ready event's "fit" object (memory stage 2): the step, the requested layout, the fitted cache budget and the
+// measured memory. The fitted slot count and --ctx are the event's own "streams" and "context". Numbers only.
+inline std::string BatchFitJson(const arcane::FitLayout& layout, int streams, int context, uint64_t cache_budget) {
+  return std::string("{\"step\":\"") + arcane::FitStepName(layout.step) + "\",\"requested\":{\"streams\":" +
+         std::to_string(streams) + ",\"context\":" + std::to_string(context) + ",\"cache_mib\":" +
+         std::to_string(cache_budget >> 20) + "},\"cache_mib\":" + std::to_string(layout.cache_budget >> 20) +
+         ",\"free_bytes\":" + std::to_string(layout.free_bytes) + ",\"need_bytes\":" + std::to_string(layout.need_bytes) +
+         "}";
+}
+
+inline int BatchedServe(const std::string& checkpoint, int context, int streams, int prefill_rows=kPrefillAuto,
+                        int cache_mib=0, int short_streams=0, int short_ctx=0, bool session_replay=false,
+                        bool slot_resume=true, bool slot_checkpoints=true, bool vision=false,
+                        int host_reserve_mib=arcane::kServeHostReserveMib, const std::string& state_dir="",
+                        int state_disk_gib=64, bool cache_probation=true, int state_write_gib_per_day=300,
+                        int cache_idle_minutes=30, int mtp_window=arcane::kDefaultMtpPrefix,
+                        const std::vector<int>& draft_blocks={}, int state_write_delay_ms=0,
+                        bool state_disk_ladder=false, bool state_disk_fork=false, bool fit=true) {
+  // each slot's MTP cache holds the positions that the server's default window needs, not the context.
+  int mtp_rows = arcane::MtpSlotRows(context, mtp_window);
+  // A vision tower of plain HF tensors cannot run: say so before the model loads, not after.
+  if (vision)
+    if (const std::string fault = arcane::VisionTowerFault(checkpoint); !fault.empty()) {
+      std::fprintf(stderr, "serve error: --vision: %s\n", fault.c_str());
+      return 2;
+    }
+  Engine engine(checkpoint, context, prefill_rows, mtp_rows);
+  if (vision) engine.EnableVision(checkpoint);
+  size_t cache_budget = size_t(cache_mib) << 20;
+  // The reserve that the memory fit and the admission check use (--admission-reserve-mib), also without a cache.
+  std::fprintf(stderr, "%s\n", arcane::AdmissionReserveLine().c_str());
+  // Memory stage 2: the layout that fits now. A layout that fits stays as requested, and the ready event is the same.
+  std::string fit_json;
+  if (fit) {
+    arcane::FitLayout layout = engine.FitServeLayout(streams, cache_budget, short_streams, short_ctx);
+    if (layout.step != arcane::FitStep::kRequested) {
+      bool measure_short = false;
+      if (layout.context != context) {
+        mtp_rows = arcane::MtpSlotRows(layout.context, mtp_window);
+        engine.FitContext(layout.context, mtp_rows);
+        const auto measured = engine.FitCacheAfterContext(layout.streams, cache_budget, layout.cache_budget,
+                                                          short_streams, short_ctx);
+        measure_short = !measured;
+        if (measured) layout.cache_budget = *measured;
+      }
+      fit_json = BatchFitJson(layout, streams, context, cache_budget);
+      engine.SetServeFitNote(arcane::FitRefusalNote(layout, streams, context, cache_budget, measure_short));
+      streams = layout.streams;
+      context = layout.context;
+      cache_budget = layout.cache_budget;
+    }
+  }
+  arcane::BatchSession<Engine> session(engine, streams, cache_budget, short_streams, short_ctx);
+  // Engine::AblPass supports per-row stock+ablate masking in one GPU pass; looped/LoRA/steer still isolate.
+  session.SetAddonBucketOptions(arcane::BucketPlannerOptions{arcane::kMaxRows, true});
+  engine.EnsureServeMtpCaches(arcane::MtpCacheCaller::kBatchedServe);
+  std::unique_ptr<BatchPrefixCache> cache;
+  if (cache_budget) {
+    std::optional<arcane::StateDiskOptions> disk;
+    if (!state_dir.empty())
+      disk = BatchStateDiskOptions(checkpoint, state_dir, state_disk_gib, engine.PrefillRows(), vision,
+                                   state_write_gib_per_day, mtp_rows, state_write_delay_ms, state_disk_ladder);
+    cache = std::make_unique<BatchPrefixCache>(engine, cache_budget, session_replay, streams, slot_resume,
+                                               slot_checkpoints, uint64_t(host_reserve_mib) << 20, std::move(disk),
+                                               cache_probation, cache_idle_minutes);
+    cache->SetForkPoints(state_disk_fork && cache->DiskOn());
+    session.SetCacheHooks(cache->Hooks());
+  }
+  // Re-send fix A (End points keep the prompt outputs) and fix B (the Pre point) need slot checkpoints: the session
+  // asks the checkpoint hooks. The line shows whether they run; there is no switch.
+  const bool points = cache && cache->CheckpointsOn();
+  if (points) session.SetPreEnd(arcane::kPreEndMinTokens);
+  // ARCANE_EXACT_RESUME=1 makes a longer prompt resume a slot checkpoint only at a
+  // core-grid point, so its prefill equals the cold one (BatchSession::SetExactResume). Default on; =0 turns it off.
+  const char* exact_text = arcane::SwitchText("ARCANE_EXACT_RESUME");
+  if (exact_text && *exact_text && std::string(exact_text) != "0" && std::string(exact_text) != "1") {
+    std::fprintf(stderr, "serve: ARCANE_EXACT_RESUME must be 0 or 1\n");
+    return 2;
+  }
+  const bool exact_resume = points && (!exact_text || !*exact_text || std::string(exact_text) == "1");
+  session.SetExactResume(exact_resume);
+  // Twin prompts: ARCANE_TWIN=1 lets the first prefill command of a
+  // cold request copy the End or Pre point of another slot's prompt (BatchSession::TwinCopy). Exact resume only. Default
+  // on; =0 turns it off. The line is printed only when the switch is set.
+  const char* twin_text = arcane::SwitchText("ARCANE_TWIN");
+  if (twin_text && *twin_text && std::string(twin_text) != "0" && std::string(twin_text) != "1") {
+    std::fprintf(stderr, "serve: ARCANE_TWIN must be 0 or 1\n");
+    return 2;
+  }
+  const bool twin = exact_resume && (!twin_text || !*twin_text || std::string(twin_text) == "1");
+  session.SetTwin(twin);
+  if (twin_text && *twin_text) std::fprintf(stderr, "slot_checkpoint twin=%d\n", int(twin));
+  std::fprintf(stderr, "slot_checkpoint end_resume=%d pre_end=%d pre_end_min=%zu exact_resume=%d\n", int(points), int(points),
+               points ? arcane::kPreEndMinTokens : size_t(0), int(exact_resume));
+  BatchSpecDecoder spec(engine, draft_blocks);
+  session.SetSpecHooks(spec.Hooks());
+  // Structured output (struct-guard.md): the compile never runs on this loop. The
+  // service's worker loads the vocabulary from the checkpoint's tokenizer.json at the first constrained request (a
+  // server that sends none pays nothing) and compiles in the helper process; an open of a spec that still compiles
+  // is refused as constraint_pending, and the server opens it again.
+  session.SetConstraintFactory(arcane::ServeConstraintFactory(arcane::StartConstraintService(
+      [path = checkpoint + "/tokenizer.json"] { return arcane::LoadConstraintVocab(path, arcane::kVocab, 248046); })));
+  // ARCANE_PACKED_ROWS: rows of one packed verify pass (default: 16 rows from 4 decoders where the engine runs
+  // them, else 8; a value 8 to 16 is a fixed cap).
+  arcane::PackedRowsSetting pass_rows;
+  try {
+    pass_rows = arcane::PackedRowsOption(arcane::SwitchText("ARCANE_PACKED_ROWS"));
+    session.SetPassRows(pass_rows.rows, pass_rows.wide_from);
+  } catch (const std::invalid_argument& error) {
+    std::fprintf(stderr, "serve: %s\n", error.what());
+    return 2;
+  }
+  std::fputs(arcane::PackedRowsNotice(pass_rows).c_str(), stderr);
+  if (cache) cache->SetMtp(&spec);
+  engine.WarmPlans();
+  HIP_OK(hipDeviceSynchronize());
+  // `memory ready` comes before the slots and checkpoints; this is the headroom that the cache really has.
+  Engine::ReportMemory("serve");
+  std::string contexts;
+  for (const int slot_context : session.SlotContexts()) contexts += (contexts.empty() ? "" : ",") + std::to_string(slot_context);
+  const bool disk = cache && cache->DiskOn();
+  if (disk) KeepRunningOnTerm();
+  // "state_disk": the engine takes stage commands (the server sends them only then).
+  // the line limit follows the largest slot context (serve_line.h); the server reads it from "line_bytes".
+  arcane::ServeLineReader reader(0, arcane::ServeLineBytes(context));
+  const std::string loop_ready = engine.LoopRequests()
+      ? (",\"loop_request\":1,\"loop_max_passes\":" + std::to_string(engine.LoopMaxPasses())) : "";
+  std::printf("{\"event\":\"ready\",\"context\":%d,\"streams\":%d,\"prefill_rows\":%d,\"slot_contexts\":[%s],"
+              "\"protocol\":\"batch-v1\",\"cache_tail\":true,%s\"line_bytes\":%zu,\"ping\":true,%s%s%s%s%s%s}\n", context, streams,
+              engine.PrefillRows(), contexts.c_str(), cache && cache->ExtendTails() ? "\"tail_extend\":true," : "", reader.Limit(), arcane::ReadyModelJson().c_str(),
+              disk ? ",\"state_disk\":true,\"stage_job\":true" : "", engine.AblateRequests() ? ",\"ablate_request\":1" : "",
+              loop_ready.c_str(), arcane::BatchReadyConstraintField().c_str(),
+              fit_json.empty() ? "" : (",\"fit\":" + fit_json).c_str());
+  std::fflush(stdout);
+  std::string line;
+  bool oversized;
+  const int profile_every = arcane::SwitchText("ARCANE_SERVE_PROFILE") ? std::atoi(arcane::SwitchText("ARCANE_SERVE_PROFILE")) : 0;
+  int profiled = 0;
+  while (reader.Next(line, oversized)) {
+    std::string op;
+    std::optional<size_t> cursor;
+    size_t restored = 0;  // rows that a prefill command copied from another slot (BatchSession::PrefillRestored)
+    const double command_start = arcane::GenerationNow();
+    try {
+      if (oversized) throw std::runtime_error("request exceeds the serve JSON-line limit");
+      const auto command = arcane::ParseBatchCommand(line, context);
+      op = command.op;
+      std::vector<arcane::BatchEvent> events;
+      // W1: a bad tenant field refuses only this open (recoverable, the fixed message). A stage reads nothing.
+      if (command.refusal && op == "open") throw arcane::RecoverableOpenError(*command.refusal);
+      if (op == "prefill") session.SetPrefillGrid(command.grid);
+      if (command.refusal && op == "stage") std::printf("{\"event\":\"staged\",\"state\":\"none\",\"tokens\":0}\n");
+      else if (op == "open") events = session.Open(command.request_id, *command.request, true);
+      else if (op == "prefill" && !command.request_ids.empty()) {
+        // Each verify pass inside the chunk publishes at once, then marks its end, so tokens reach clients during
+        // the chunk. The command's own events follow the last part.
+        events = session.Prefill(command.request_id, command.request_ids, command.every,
+                                 [](std::vector<arcane::BatchEvent> part) {
+                                   for (const auto& event : part) PrintBatchEvent(event);
+                                   std::printf("{\"event\":\"batch_part\",\"op\":\"verify_step\"}\n");
+                                   std::fflush(stdout);
+                                 });
+        cursor = session.PrefillCursor();
+        restored = session.PrefillRestored();
+      }
+      else if (op == "prefill") {
+        events = session.Prefill(command.request_id);
+        cursor = session.PrefillCursor();
+        restored = session.PrefillRestored();
+      }
+      else if (op == "step") events = session.Step(command.request_ids);
+      else if (op == "spec_step") events = session.SpecStep(command.request_id);
+      else if (op == "verify_step") {
+        events = session.VerifyStep(command.request_ids);
+        // ARCANE_SERVE_PROFILE=N: per-stage GPU time of packed passes, reported every N passes (marks add time).
+        if (profile_every > 0 && ++profiled == 1) engine.EnableProfile(true);
+        if (profile_every > 0 && profiled > profile_every) {
+          std::fprintf(stderr, "serve profile: %d verify_step commands, %zu requests in the last\n", profile_every,
+                       command.request_ids.size());
+          engine.Report(profile_every);
+          engine.EnableProfile(true);
+          profiled = 1;
+        }
+      }
+      else if (op == "stage") {
+        // Counts only: the read state and the length of the disk state.
+        const auto staged = session.Stage(*command.request, command.position, command.read, command.job);
+        std::printf("{\"event\":\"staged\",\"state\":\"%s\",\"tokens\":%zu,\"reason\":%s,\"tag\":%llu,\"best\":%zu,"
+                    "\"wait\":%s}\n", staged.state.c_str(), staged.tokens,
+                    JsonQuote(staged.reason.empty() ? "-" : staged.reason).c_str(), static_cast<unsigned long long>(staged.tag),
+                    staged.best_tokens, JsonQuote(staged.wait_cause).c_str());
+      }
+      else if (op == "ping") {}  // the watchdog's liveness check: no state change, the batch_end below is the reply
+      else session.Close(command.request_id);
+      for (const auto& event : events) PrintBatchEvent(event);
+    } catch (const std::exception& error) {
+      std::printf("{\"event\":\"error\",\"error\":%s,\"recoverable\":%s}\n", JsonQuote(error.what()).c_str(),
+                  arcane::IsRecoverableBatchError(error, op, session.Poisoned()) ? "true" : "false");
+    }
+    // engine_s: from the parsed line to this event, so the server can tell its own overhead from engine time.
+    // restored: the server counts those rows as progress with no prefill time (server/batch_backend.py _copied_rows).
+    std::printf("{\"event\":\"batch_end\",\"op\":%s%s%s,\"engine_s\":%.6f}\n", JsonQuote(op).c_str(),
+                cursor ? (",\"cursor\":" + std::to_string(*cursor)).c_str() : "",
+                restored ? (",\"restored\":" + std::to_string(restored)).c_str() : "", arcane::GenerationNow() - command_start);
+    std::fflush(stdout);
+    // A first token is out: its prompt end (MTP warm-up, End checkpoint) runs while the server reads it.
+    // A failure poisons the session, and the engine stops below, as after a failed command. Its error event comes
+    // after the boundary, so the server reads it with the next command and fails the requests (a fatal error).
+    if (const auto failed = session.TrySettlePrompt()) {
+      std::fprintf(stderr, "prompt end failed: %s\n", failed->c_str());
+      std::printf("{\"event\":\"error\",\"error\":%s,\"recoverable\":false}\n", JsonQuote("prompt end failed: " + *failed).c_str());
+      std::fflush(stdout);
+    }
+    // Sampler or allocation failures can follow a state write. No retry is safe.
+    if (session.Poisoned()) return 1;
+  }
+  // End of input: the server stops this engine. Write the states that the next start of this binary can use.
+  if (cache) cache->FlushToDisk(kStateFlushSeconds, session.FrontierPoints());
+  return 0;
+}
+
+inline std::optional<int> TryBatchedServeCommand(int argc, char** argv) {
+  bool requested = false;
+  for (int index = 3; index < argc; ++index) requested |= std::string(argv[index]) == "--streams";
+  if (!requested) return std::nullopt;
+  try {
+    static_assert(kMaxRows==arcane::kServeBatchSlots);
+    std::vector<std::string_view> args;
+    for (int index=3;index<argc;++index) args.emplace_back(argv[index]);
+    const auto settings=arcane::ParseBatchedServeSettings(args);
+    // Read and check the head file before the model loads, so a bad file costs no load time.
+    std::vector<int> draft_blocks;
+    if (!settings.draft_blocks.empty())
+      draft_blocks=arcane::ReadServeDraftBlocks(settings.draft_blocks,arcane::kVocab/128);
+    // --admission-reserve-mib, before the admission check runs.
+    if (settings.admission_reserve_mib > 0)
+      SetAdmissionReserveBytes(AdmissionReserveFromMib(uint64_t(settings.admission_reserve_mib)));
+    return BatchedServe(argv[2],settings.ctx,settings.streams,settings.prefill_rows,settings.cache_mib,
+                        settings.short_streams,settings.short_ctx,settings.session_replay,settings.slot_resume,
+                        settings.slot_checkpoints,settings.vision,settings.host_reserve_mib,settings.state_dir,
+                        settings.state_disk_gib,settings.cache_probation,settings.state_write_gib_per_day,
+                        settings.cache_idle_minutes,settings.mtp_window,draft_blocks,settings.state_write_delay_ms,
+                        settings.state_disk_ladder,settings.state_disk_fork,settings.fit);
+  } catch (const arcane::AdmissionRefused& error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    std::printf("{\"event\":\"admission_refused\",\"error\":%s}\n", JsonQuote(error.what()).c_str());
+    std::fflush(stdout);
+    return 4;
+  } catch (const std::exception& error) {
+    // A memory refusal is a block of lines (engine/runtime/batch_admission.h): keep the options on their own line.
+    std::fprintf(stderr, "batched serve error: %s\n  options: serve CKPT --streams 1..8 [--ctx 1..262144] [--prefill 0..4096] [--conversation-cache-mib 0..131072] [--host-reserve-mib 1024..131072] [--admission-reserve-mib 1024..1048576] [--short-streams N --short-ctx T] [--cache-probation 0|1] [--cache-idle-minutes 1..10080] [--mtp-window 0..262144] [--draft-blocks FILE] [--state-dir DIR [--state-disk-gib 1..65536] [--state-disk-write-gib-per-day 0..65536] [--state-disk-write-delay-ms 0..60000] [--state-disk-ladder 0|1] [--state-disk-fork 0|1]]\n", error.what());
+    return 2;
+  }
+}

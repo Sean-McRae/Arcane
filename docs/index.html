@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arcane — Arcane-native LLM inference for AMD Strix Halo</title>
+<meta name="description" content="Arcane is a high-performance C++20 and HIP inference engine for AMD Strix Halo (gfx1151). EXL3 and FP8 models, lossless speculative decoding, 1M-token context, tiered state cache and an OpenAI + Anthropic compatible API.">
+<meta property="og:title" content="Arcane — Arcane-native LLM inference for AMD Strix Halo">
+<meta property="og:description" content="EXL3 & FP8. Lossless speculation. 1M context. One-command setup. The Strix Halo inference engine.">
+<meta name="twitter:card" content="summary_large_image">
+<meta property="og:image" content="https://sean-mcrae.github.io/Arcane/brand/arcane-banner.png">
+<link rel="icon" href="brand/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@500;600;700;800;900&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --void: #050314;
+    --bg: #070418;
+    --panel: #100a2b;
+    --panel-2: #150e39;
+    --line: #2a1f5e;
+    --line-2: #3a2b78;
+    --cyan: #5fe4ff;
+    --blue: #38bdf8;
+    --violet: #8b6bff;
+    --purple: #a78bfa;
+    --magenta: #e06bff;
+    --gold: #ffd166;
+    --text: #f3efff;
+    --muted: #b3a9d9;
+    --dim: #8a7fb8;
+    --serif: 'Cinzel', Georgia, 'Times New Roman', serif;
+    --sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+    --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    --grad: linear-gradient(100deg, var(--cyan) 0%, var(--violet) 52%, var(--magenta) 100%);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 16px; line-height: 1.65;
+    -webkit-font-smoothing: antialiased; overflow-x: hidden;
+  }
+  ::selection { background: rgba(139, 107, 255, .45); color: #fff; }
+  a { color: var(--cyan); text-decoration: none; }
+  a:hover { color: #fff; }
+  .wrap { width: min(1160px, 92vw); margin: 0 auto; }
+  .serif { font-family: var(--serif); }
+  .grad-text {
+    background: var(--grad); -webkit-background-clip: text; background-clip: text;
+    color: transparent;
+  }
+  .eyebrow {
+    font-family: var(--sans); font-weight: 700; font-size: 12px; letter-spacing: .22em;
+    text-transform: uppercase; color: var(--cyan); margin: 0 0 14px;
+  }
+  h1, h2, h3 { font-family: var(--serif); font-weight: 700; line-height: 1.12; margin: 0; }
+  h2 { font-size: clamp(30px, 4.2vw, 48px); letter-spacing: .01em; }
+  h3 { font-size: 20px; letter-spacing: .01em; }
+  p { margin: 0 0 16px; color: var(--muted); }
+  section { position: relative; padding: 96px 0; }
+  .center { text-align: center; }
+  .lead { font-size: 18px; color: var(--muted); max-width: 720px; }
+
+  /* ambient backdrop */
+  .aurora {
+    position: fixed; inset: 0; z-index: -2; pointer-events: none;
+    background:
+      radial-gradient(60vw 50vh at 82% -5%, rgba(139,107,255,.22), transparent 70%),
+      radial-gradient(55vw 45vh at 8% 18%, rgba(56,189,248,.14), transparent 70%),
+      radial-gradient(50vw 45vh at 55% 100%, rgba(224,107,255,.10), transparent 70%),
+      var(--bg);
+  }
+  .grain {
+    position: fixed; inset: 0; z-index: -1; pointer-events: none; opacity: .35;
+    background-image: radial-gradient(rgba(255,255,255,.045) 1px, transparent 1px);
+    background-size: 32px 32px;
+  }
+
+  /* nav */
+  header.nav {
+    position: sticky; top: 0; z-index: 50;
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    background: rgba(7, 4, 24, .72); border-bottom: 1px solid rgba(58, 43, 120, .55);
+  }
+  .nav-in { display: flex; align-items: center; justify-content: space-between; height: 68px; }
+  .brand { display: inline-flex; align-items: center; gap: 11px; font-family: var(--serif); font-weight: 800; font-size: 22px; letter-spacing: .12em; color: var(--text); }
+  .brand img { width: 34px; height: 34px; filter: drop-shadow(0 0 10px rgba(139,107,255,.7)); }
+  .nav-links { display: flex; align-items: center; gap: 26px; font-size: 14px; font-weight: 500; }
+  .nav-links a { color: var(--muted); }
+  .nav-links a:hover { color: #fff; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 9px;
+    padding: 12px 22px; border-radius: 12px; font-weight: 600; font-size: 14.5px;
+    border: 1px solid transparent; cursor: pointer; transition: transform .2s ease, box-shadow .25s ease, border-color .2s ease, background .2s ease;
+    white-space: nowrap;
+  }
+  .btn-primary {
+    background: var(--grad); color: #0a0620;
+    box-shadow: 0 0 0 1px rgba(160,130,255,.35), 0 10px 34px -8px rgba(139,107,255,.75);
+  }
+  .btn-primary:hover { transform: translateY(-2px); box-shadow: 0 0 0 1px rgba(180,160,255,.6), 0 16px 44px -8px rgba(139,107,255,.95); color: #0a0620; }
+  .btn-ghost { border-color: var(--line-2); color: var(--text); background: rgba(21,14,57,.55); }
+  .btn-ghost:hover { border-color: var(--violet); color: #fff; transform: translateY(-2px); box-shadow: 0 8px 26px -10px rgba(139,107,255,.7); }
+  .btn-sm { padding: 9px 16px; font-size: 13.5px; border-radius: 10px; }
+
+  /* hero */
+  .hero { padding: 84px 0 72px; overflow: hidden; }
+  .hero-grid { display: grid; grid-template-columns: 1.08fr .92fr; gap: 48px; align-items: center; position: relative; z-index: 2; }
+  .hero h1 { font-size: clamp(42px, 6.2vw, 78px); letter-spacing: .015em; margin: 0 0 20px; font-weight: 800; }
+  .hero h1 .line2 { display: block; }
+  .hero .lead { font-size: 19px; margin-bottom: 30px; max-width: 600px; }
+  .hero-ctas { display: flex; flex-wrap: wrap; gap: 14px; margin-bottom: 30px; }
+  .hero-meta { display: flex; flex-wrap: wrap; gap: 10px 20px; font-size: 13px; color: var(--dim); }
+  .hero-meta span { display: inline-flex; align-items: center; gap: 7px; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 10px var(--cyan); display: inline-block; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 9px; padding: 7px 15px; border-radius: 999px;
+    border: 1px solid rgba(139,107,255,.45); background: rgba(21,14,57,.62);
+    font-size: 12.5px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: #d6ccff; margin-bottom: 24px;
+  }
+  .pill .dot { animation: pulse 2.2s ease-in-out infinite; }
+
+  .hero-art { position: relative; height: 440px; display: grid; place-items: center; }
+  .hero-art .halo {
+    position: absolute; width: 430px; height: 430px; border-radius: 50%;
+    background: radial-gradient(circle, rgba(139,107,255,.36), rgba(56,189,248,.10) 48%, transparent 70%);
+    filter: blur(6px); animation: breathe 6s ease-in-out infinite;
+  }
+  .sigil-wrap { position: relative; width: 380px; height: 380px; display: grid; place-items: center; }
+  .sigil-wrap .ring {
+    position: absolute; inset: 0; border-radius: 50%;
+    border: 1.5px dashed rgba(167,139,250,.5);
+    animation: spin 32s linear infinite;
+  }
+  .sigil-wrap .ring.r2 { inset: 34px; border-color: rgba(95,228,255,.35); border-style: dotted; animation-direction: reverse; animation-duration: 26s; }
+  .sigil-wrap .ring.r3 { inset: 68px; border-color: rgba(224,107,255,.32); border-style: solid; border-width: 1px; border-left-color: transparent; border-right-color: transparent; animation-duration: 18s; }
+  .sigil-wrap img { width: 280px; height: 280px; filter: drop-shadow(0 0 26px rgba(139,107,255,.8)); animation: floaty 7s ease-in-out infinite; }
+  .orb {
+    position: absolute; width: 10px; height: 10px; border-radius: 50%;
+    background: #d6f5ff; box-shadow: 0 0 16px 4px rgba(95,228,255,.9);
+    top: 6%; left: 50%;
+  }
+  .orb.o2 { top: 82%; left: 86%; width: 7px; height: 7px; box-shadow: 0 0 14px 3px rgba(224,107,255,.9); background: #f3d2ff; }
+
+  /* stats strip */
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; margin-top: 56px; position: relative; z-index: 2; }
+  .stat {
+    border: 1px solid var(--line); border-radius: 16px; padding: 22px 22px 20px;
+    background: linear-gradient(160deg, rgba(21,14,57,.8), rgba(12,8,36,.72));
+    position: relative; overflow: hidden;
+  }
+  .stat::before { content: ''; position: absolute; top: 0; left: 18px; right: 18px; height: 1px; background: linear-gradient(90deg, transparent, rgba(167,139,250,.8), transparent); }
+  .stat b { display: block; font-family: var(--serif); font-size: 30px; font-weight: 700; letter-spacing: .01em; }
+  .stat span { font-size: 12.5px; color: var(--dim); letter-spacing: .04em; text-transform: uppercase; font-weight: 600; }
+
+  /* feature cards */
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-top: 44px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 24px; margin-top: 40px; }
+  .card {
+    border: 1px solid var(--line); border-radius: 18px; padding: 26px 24px;
+    background: linear-gradient(160deg, rgba(21,14,57,.78), rgba(10,7,30,.72));
+    transition: transform .28s ease, border-color .28s ease, box-shadow .28s ease;
+    position: relative; overflow: hidden;
+  }
+  .card::after {
+    content: ''; position: absolute; inset: 0; opacity: 0; transition: opacity .3s ease; pointer-events: none;
+    background: radial-gradient(360px 180px at 20% 0%, rgba(139,107,255,.16), transparent 70%);
+  }
+  .card:hover { transform: translateY(-4px); border-color: rgba(139,107,255,.65); box-shadow: 0 22px 50px -24px rgba(100,70,230,.8); }
+  .card:hover::after { opacity: 1; }
+  .ico {
+    width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; margin-bottom: 18px;
+    background: linear-gradient(145deg, rgba(95,228,255,.15), rgba(224,107,255,.15));
+    border: 1px solid rgba(139,107,255,.4); box-shadow: inset 0 0 18px rgba(139,107,255,.18);
+  }
+  .ico svg { width: 23px; height: 23px; stroke: url(#ig); }
+  .card h3 { margin-bottom: 9px; }
+  .card p { margin: 0; font-size: 14.5px; }
+
+  /* charts */
+  .chart-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 22px; margin-top: 34px; }
+  .chart-card {
+    border: 1px solid var(--line); border-radius: 18px; padding: 16px;
+    background: linear-gradient(160deg, rgba(18,11,48,.8), rgba(8,6,26,.8));
+  }
+  .chart-card img { width: 100%; height: auto; display: block; border-radius: 10px; }
+  .chart-card.wide { grid-column: 1 / -1; }
+  .chart-note { font-size: 12.5px; color: var(--dim); margin-top: 10px; padding: 0 4px 2px; }
+  table.data {
+    width: 100%; border-collapse: collapse; margin-top: 28px; font-size: 14.5px;
+    border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
+  }
+  table.data th, table.data td { padding: 12px 16px; text-align: left; border-bottom: 1px solid rgba(42,31,94,.7); }
+  table.data th { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); background: rgba(21,14,57,.7); font-weight: 600; }
+  table.data td:not(:first-child), table.data th:not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; }
+  table.data tr:last-child td { border-bottom: none; }
+  table.data td b { color: #fff; }
+  .tag { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; background: rgba(95,228,255,.12); color: var(--cyan); border: 1px solid rgba(95,228,255,.3); }
+
+  /* terminal */
+  .term {
+    border-radius: 16px; border: 1px solid var(--line-2); overflow: hidden;
+    background: #08051c; box-shadow: 0 30px 80px -40px rgba(100,70,230,.85);
+  }
+  .term-bar { display: flex; align-items: center; gap: 8px; padding: 12px 16px; background: #110b31; border-bottom: 1px solid var(--line); }
+  .term-bar i { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
+  .term-bar .t { margin-left: 10px; font-family: var(--mono); font-size: 12px; color: var(--dim); }
+  .term-body { padding: 22px 22px 24px; font-family: var(--mono); font-size: 13.5px; line-height: 1.9; overflow-x: auto; }
+  .term-body .cmd::before { content: '❯ '; color: var(--cyan); font-weight: 700; }
+  .term-body .prompt { color: var(--magenta); }
+  .term-body .dim { color: var(--dim); }
+  .term-body .ok { color: #7ff0c4; }
+  .term-body .out { color: #cfc6f5; }
+  .typing::after { content: '▌'; color: var(--cyan); animation: blink 1s steps(2) infinite; margin-left: 2px; }
+  .copy-btn { margin-left: auto; background: rgba(95,228,255,.08); border: 1px solid rgba(95,228,255,.28); color: var(--cyan); border-radius: 8px; padding: 5px 11px; font-family: var(--sans); font-size: 12px; font-weight: 600; cursor: pointer; }
+  .copy-btn:hover { background: rgba(95,228,255,.18); color: #fff; }
+
+  .steps { display: grid; gap: 22px; }
+  .step { display: grid; grid-template-columns: 40px 1fr; gap: 18px; align-items: start; }
+  .step .num {
+    width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center;
+    font-family: var(--serif); font-weight: 700; font-size: 18px; color: #fff;
+    background: linear-gradient(145deg, rgba(139,107,255,.4), rgba(224,107,255,.25));
+    border: 1px solid rgba(167,139,250,.55);
+  }
+  .step h3 { margin: 4px 0 8px; }
+  .step pre {
+    margin: 10px 0 0; padding: 16px 18px; border-radius: 12px; background: #08051c; border: 1px solid var(--line);
+    font-family: var(--mono); font-size: 13px; line-height: 1.75; color: #d9d2f5; overflow-x: auto; position: relative;
+  }
+  .step pre .hl { color: var(--cyan); }
+  .step pre .c { color: var(--dim); }
+  .step .copy-btn { position: absolute; top: 10px; right: 10px; }
+
+  /* screenshots */
+  .shot { border-radius: 16px; border: 1px solid var(--line-2); overflow: hidden; box-shadow: 0 30px 80px -44px rgba(100,70,230,.9); background: #08051c; }
+  .shot img { display: block; width: 100%; height: auto; }
+
+  .doc-links { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-top: 36px; }
+  .doc-link {
+    display: block; padding: 18px 18px; border-radius: 14px; border: 1px solid var(--line);
+    background: rgba(16,10,43,.66); transition: border-color .2s, transform .2s, background .2s;
+  }
+  .doc-link:hover { border-color: var(--violet); transform: translateY(-3px); background: rgba(21,14,57,.85); }
+  .doc-link b { display: block; font-family: var(--serif); font-size: 15px; color: var(--text); margin-bottom: 4px; }
+  .doc-link span { font-size: 12.5px; color: var(--dim); }
+
+  .cta-band {
+    border: 1px solid var(--line-2); border-radius: 24px; padding: 54px 40px; text-align: center;
+    background:
+      radial-gradient(500px 240px at 50% 0%, rgba(139,107,255,.28), transparent 70%),
+      linear-gradient(160deg, rgba(21,14,57,.9), rgba(8,6,26,.9));
+    position: relative; overflow: hidden;
+  }
+  .cta-band h2 { margin-bottom: 14px; }
+  .cta-band p { max-width: 600px; margin: 0 auto 26px; }
+  .cta-band .hero-ctas { justify-content: center; margin-bottom: 0; }
+
+  footer { border-top: 1px solid var(--line); padding: 40px 0 46px; margin-top: 40px; }
+  .foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 20px; font-size: 13.5px; color: var(--dim); }
+  .foot .brand { font-size: 18px; }
+  .foot .brand img { width: 26px; height: 26px; }
+  .foot a { color: var(--muted); }
+
+  /* reveal */
+  .reveal { opacity: 0; transform: translateY(22px); transition: opacity .7s ease, transform .7s ease; }
+  .reveal.in { opacity: 1; transform: none; }
+
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.8); } }
+  @keyframes breathe { 0%, 100% { transform: scale(1); opacity: .9; } 50% { transform: scale(1.08); opacity: 1; } }
+  @keyframes floaty { 0%, 100% { transform: translateY(-7px) rotate(-1deg); } 50% { transform: translateY(7px) rotate(1deg); } }
+  @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
+
+  @media (max-width: 960px) {
+    .hero-grid { grid-template-columns: 1fr; gap: 20px; }
+    .hero-art { height: 320px; order: -1; }
+    .sigil-wrap { width: 280px; height: 280px; }
+    .sigil-wrap img { width: 210px; height: 210px; }
+    .hero-art .halo { width: 320px; height: 320px; }
+    .stats { grid-template-columns: repeat(2, 1fr); }
+    .grid-3, .grid-2, .chart-grid, .doc-links { grid-template-columns: 1fr; }
+    .nav-links .hide-m { display: none; }
+    section { padding: 72px 0; }
+  }
+  @media (max-width: 560px) {
+    .stats { grid-template-columns: 1fr 1fr; gap: 12px; }
+    .nav-links { gap: 14px; }
+    .btn { padding: 11px 16px; }
+    .cta-band { padding: 38px 20px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  }
+</style>
+</head>
+<body>
+<div class="aurora"></div>
+<div class="grain"></div>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <linearGradient id="ig" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5fe4ff"/><stop offset=".55" stop-color="#a78bfa"/><stop offset="1" stop-color="#e06bff"/></linearGradient>
+</defs></svg>
+
+<header class="nav">
+  <div class="wrap nav-in">
+    <a class="brand" href="#top"><img src="brand/arcane-logo.svg" alt="">ARCANE</a>
+    <nav class="nav-links">
+      <a href="#features" class="hide-m">Features</a>
+      <a href="#performance" class="hide-m">Benchmarks</a>
+      <a href="#quickstart" class="hide-m">Quick start</a>
+      <a href="#docs" class="hide-m">Docs</a>
+      <a class="btn btn-primary btn-sm" href="https://github.com/Sean-McRae/Arcane" target="_blank" rel="noopener">★ GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  <!-- HERO -->
+  <section class="hero">
+    <canvas id="spark-canvas" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;opacity:.85"></canvas>
+    <div class="wrap">
+      <div class="hero-grid">
+        <div>
+          <div class="pill"><span class="dot"></span> v0.42.11 · Strix Halo native</div>
+          <h1 class="serif">Summon the<br><span class="grad-text">Arcane</span> engine<span class="line2"></span></h1>
+          <p class="lead">An inference engine forged for AMD Strix Halo. EXL3 and FP8 models, lossless speculative decoding, 1M-token context, and a tiered state cache — behind an OpenAI and Anthropic compatible API.</p>
+          <div class="hero-ctas">
+            <a class="btn btn-primary" href="#quickstart">Get started →</a>
+            <a class="btn btn-ghost" href="https://github.com/Sean-McRae/Arcane" target="_blank" rel="noopener">Read the source</a>
+          </div>
+          <div class="hero-meta">
+            <span><i class="dot"></i> One-command setup</span>
+            <span><i class="dot"></i> Apache-2.0</span>
+            <span><i class="dot"></i> gfx1151 · ROCm 10.1 / 7.2.4</span>
+            <span><i class="dot"></i> Qwen4-35B-A3B &amp; Flash-Next</span>
+          </div>
+        </div>
+        <div class="hero-art" aria-hidden="true">
+          <div class="halo"></div>
+          <div class="sigil-wrap">
+            <div class="ring"></div>
+            <div class="ring r2"></div>
+            <div class="ring r3"></div>
+            <img src="brand/arcane-logo.svg" alt="">
+            <span class="orb"></span><span class="orb o2"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="stats">
+        <div class="stat reveal"><b class="grad-text" data-count="223.4" data-suffix=" tok/s">223.4 tok/s</b><span>Aggregate decode · 4 streams</span></div>
+        <div class="stat reveal"><b class="grad-text" data-count="3712" data-suffix=" tok/s">3,712 tok/s</b><span>Peak prefill · Qwen4 EXL3</span></div>
+        <div class="stat reveal"><b class="grad-text">1M</b><span>Token context window</span></div>
+        <div class="stat reveal"><b class="grad-text">0.13 s</b><span>Warm resume · 43K session</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- FEATURES -->
+  <section id="features">
+    <div class="wrap">
+      <p class="eyebrow center">The craft</p>
+      <h2 class="center reveal">Built for the <span class="grad-text">metal it runs on</span></h2>
+      <p class="lead center reveal" style="margin:14px auto 0">Every layer — from trellis EXL3 codecs to the scheduler — was written for one GPU architecture and verified on it.</p>
+      <div class="grid-3">
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg></div>
+          <h3>Lossless speculative decoding</h3>
+          <p>The target model verifies every MTP draft token. Greedy and seeded sampled outputs are bit-identical across speculation depth and batch size — speed without drift.</p>
+        </article>
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 3 7l9 5 9-5-9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg></div>
+          <h3>EXL3 &amp; FP8 kernels</h3>
+          <p>Custom C++20 and HIP kernels decode EXL3 trellis weights inside GEMV and GEMM, with native FP8 E4M3 and BF16 paths for Qwen4. Zero scratch, zero spills.</p>
+        </article>
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2.5"/></svg></div>
+          <h3>1M-token context</h3>
+          <p>Native RoPE reaches one million tokens on Qwen4, with a segmented sparse-attention union mask keeping long prefill fast and memory bounded.</p>
+        </article>
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg></div>
+          <h3>Tiered state cache</h3>
+          <p>Conversation states live in RAM and spill to an SSD tier with a daily write budget. Warm follow-ups resume in about 0.13 seconds — even after a restart.</p>
+        </article>
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m8 9-4 3 4 3M16 9l4 3-4 3M13 5l-2 14"/></svg></div>
+          <h3>One command to serve</h3>
+          <p><code>./arcane setup</code> checks the machine, fetches the pack, verifies checksums, starts the server and sends a live test request. <code>./arcane doctor</code> prints the fix for any problem.</p>
+        </article>
+        <article class="card reveal">
+          <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 10h8M8 14h5"/></svg></div>
+          <h3>OpenAI + Anthropic API</h3>
+          <p>Chat Completions, Responses, Anthropic Messages, streaming, tools, reasoning effort, vision and schema-guided JSON output — one local endpoint.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- PERFORMANCE -->
+  <section id="performance">
+    <div class="wrap">
+      <p class="eyebrow center">Measured on silicon</p>
+      <h2 class="center reveal">Numbers from a <span class="grad-text">real Radeon 8060S</span></h2>
+      <p class="lead center reveal" style="margin:14px auto 0">Ryzen AI Max+ 395 · Radeon 8060S · gfx1151 · 128 GB unified memory · ROCm 7.2.4. No extrapolation — every figure is from a dated run.</p>
+
+      <div class="chart-grid">
+        <div class="chart-card wide reveal">
+          <picture>
+            <source media="(prefers-color-scheme: light)" srcset="img/arcane-production-speedup-light.svg">
+            <img src="img/arcane-production-speedup-dark.svg" alt="Arcane production tuning lifts aggregate decode from 69.6 to 123.8 tokens per second at 1 stream, 105.9 to 181.8 at 2 streams, and 152.8 to 223.4 at 4 streams.">
+          </picture>
+          <div class="chart-note">Arcane production stack (BF16 MTP draft head + MtpSpans fix): +78% at 1 stream, +72% at 2 streams, +46% at 4 streams. Greedy outputs verified byte-identical.</div>
+        </div>
+        <div class="chart-card reveal">
+          <picture>
+            <source media="(prefers-color-scheme: light)" srcset="img/qwen4-decode-by-context-light.svg">
+            <img src="img/qwen4-decode-by-context-dark.svg" alt="Qwen4-35B-A3B decode speed by context depth from 4K to 1M tokens.">
+          </picture>
+          <div class="chart-note">Qwen4-35B-A3B EXL3 5.05 bpw: greedy decode at depth, 4K → 1M context.</div>
+        </div>
+        <div class="chart-card reveal">
+          <picture>
+            <source media="(prefers-color-scheme: light)" srcset="img/qwen4-prefill-by-context-light.svg">
+            <img src="img/qwen4-prefill-by-context-dark.svg" alt="Qwen4-35B-A3B prefill speed by context length from 4K to 1M tokens.">
+          </picture>
+          <div class="chart-note">Qwen4-35B-A3B prefill, whole-prompt average: up to 3,712 tok/s.</div>
+        </div>
+      </div>
+
+      <table class="data reveal">
+        <thead><tr><th>Qwen4-35B-A3B · EXL3 5.05 bpw</th><th>4K</th><th>32K</th><th>256K</th><th>1M</th></tr></thead>
+        <tbody>
+          <tr><td>Prefill average (tok/s)</td><td>3,358</td><td><b>3,712</b></td><td>2,986</td><td><b>1,908</b></td></tr>
+          <tr><td>Decode · copy (tok/s)</td><td>178.3</td><td><b>179.9</b></td><td>178.4</td><td><b>140.5</b></td></tr>
+          <tr><td>Decode · code (tok/s)</td><td>107.7</td><td>90.0</td><td>99.2</td><td>73.7</td></tr>
+          <tr><td>Decode · prose (tok/s)</td><td>69.4</td><td>73.2</td><td>58.8</td><td>55.6</td></tr>
+        </tbody>
+      </table>
+      <p class="chart-note">v0.42.6 sweep · greedy · <code>--spec 7 --lookup 7</code> · performance profile · full method in <a href="https://github.com/Sean-McRae/Arcane/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener">docs/BENCHMARKS.md</a>.</p>
+    </div>
+  </section>
+
+  <!-- QUICK START -->
+  <section id="quickstart">
+    <div class="wrap">
+      <p class="eyebrow center">Get started</p>
+      <h2 class="center reveal">From bare metal to <span class="grad-text">first token</span></h2>
+      <p class="lead center reveal" style="margin:14px auto 0">Setup checks the host, downloads the model, starts the server and verifies it with a test request.</p>
+
+      <div class="grid-2" style="align-items:start;margin-top:48px">
+        <div class="steps reveal">
+          <div class="step">
+            <div class="num">1</div>
+            <div>
+              <h3>Install the engine</h3>
+              <pre><button class="copy-btn" data-copy="curl -fsSL https://raw.githubusercontent.com/Sean-McRae/Arcane/main/install.sh | bash">Copy</button><span class="c"># downloads &amp; verifies the release</span>
+curl -fsSL https://raw.githubusercontent.com/Sean-McRae/Arcane/main/install.sh | bash</pre>
+            </div>
+          </div>
+          <div class="step">
+            <div class="num">2</div>
+            <div>
+              <h3>Check &amp; start</h3>
+              <pre><button class="copy-btn" data-copy="cd ~/arcane && ./arcane doctor && ./arcane setup">Copy</button><span class="hl">cd</span> ~/arcane
+<span class="hl">./arcane</span> doctor
+<span class="hl">./arcane</span> setup</pre>
+            </div>
+          </div>
+          <div class="step">
+            <div class="num">3</div>
+            <div>
+              <h3>Send your first request</h3>
+              <pre><button class="copy-btn" data-copy='curl -sS http://127.0.0.1:8790/v1/chat/completions -H "Content-Type: application/json" -d &apos;{"model":"arcane","messages":[{"role":"user","content":"Say hello."}]}&apos;'>Copy</button>curl -sS http://127.0.0.1:8790/v1/chat/completions \
+  -H <span class="hl">'Content-Type: application/json'</span> \
+  -d <span class="hl">'{"model":"arcane","messages":[{"role":"user","content":"Say hello."}]}'</span></pre>
+            </div>
+          </div>
+          <p style="font-size:13.5px;margin-top:4px">Prefer source? <code>git clone https://github.com/Sean-McRae/Arcane.git &amp;&amp; cd Arcane &amp;&amp; ./arcane setup</code> — about 16 minutes with the ROCm 7.2.4 compiler. Full steps: <a href="https://github.com/Sean-McRae/Arcane/blob/main/docs/QUICKSTART.md" target="_blank" rel="noopener">docs/QUICKSTART.md</a>.</p>
+        </div>
+
+        <div class="term reveal" aria-label="Terminal demo">
+          <div class="term-bar">
+            <i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i>
+            <span class="t">arcane — strix-halo</span>
+          </div>
+          <div class="term-body" id="term-demo">
+            <div><span class="cmd">./arcane doctor</span></div>
+            <div class="out"><span class="ok">PASS</span>  os            Linux: AMD Ryzen AI Developer Platform 1</div>
+            <div class="out"><span class="ok">PASS</span>  gpu-arch      GPU is gfx1151</div>
+            <div class="out"><span class="ok">PASS</span>  memory        System memory 125 GiB</div>
+            <div class="out"><span class="ok">PASS</span>  gtt           GPU memory limit (GTT): 134.3 GB</div>
+            <div class="out"><span class="ok">PASS</span>  disk-state    Disk write 1954 MB/s · read 6509 MB/s</div>
+            <div class="out"><span class="ok">PASS</span>  port          127.0.0.1:8790 is free</div>
+            <div class="out"><span class="dim">18 passed, 0 failed</span></div>
+            <br>
+            <div><span class="cmd">./arcane setup</span></div>
+            <div class="out"><span class="ok">✓</span> checks passed</div>
+            <div class="out"><span class="ok">✓</span> pack verified — 4.05bpw_h6_ng6</div>
+            <div class="out"><span class="ok">✓</span> engine ready — build/engine/arcane-qwen4</div>
+            <div class="out"><span class="ok">✓</span> server healthy on 127.0.0.1:8790</div>
+            <div class="out"><span class="prompt">→</span> Arcane v0.42.11 is ready</div>
+            <br>
+            <div><span class="cmd">curl -sS localhost:8790/v1/chat/completions …</span></div>
+            <div class="out typing">"Hello, traveler. The Arcane engine is awake."</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- CLI / SCREENSHOTS -->
+  <section id="screenshots">
+    <div class="wrap">
+      <p class="eyebrow center">In the wild</p>
+      <h2 class="center reveal">Clean tools that <span class="grad-text">tell you what to do</span></h2>
+      <p class="lead center reveal" style="margin:14px auto 0">Every check names the exact fix. Setup asks before any system change, verifies every download by SHA-256, and never installs packages behind your back.</p>
+      <div class="grid-2" style="margin-top:44px">
+        <div class="shot reveal"><img src="screenshots/cli-doctor.png" alt="Arcane doctor output showing PASS checks for Strix Halo."></div>
+        <div class="shot reveal"><img src="screenshots/cli-setup.png" alt="Arcane setup wizard output."></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- DOCS -->
+  <section id="docs" style="padding-top:40px">
+    <div class="wrap">
+      <p class="eyebrow center">Grimoire</p>
+      <h2 class="center reveal">Documentation, <span class="grad-text">fully measured</span></h2>
+      <div class="doc-links">
+        <a class="doc-link reveal" href="https://github.com/Sean-McRae/Arcane/blob/main/docs/QUICKSTART.md" target="_blank" rel="noopener"><b>Quick start</b><span>New machine → running server, step by step</span></a>
+        <a class="doc-link reveal" href="https://github.com/Sean-McRae/Arcane/blob/main/docs/QWEN4.md" target="_blank" rel="noopener"><b>Qwen4 guide</b><span>EXL3, FP8, MTP, 1M context, batch exactness</span></a>
+        <a class="doc-link reveal" href="https://github.com/Sean-McRae/Arcane/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener"><b>Architecture</b><span>Modules, data flow, exactness rules, caches</span></a>
+        <a class="doc-link reveal" href="https://github.com/Sean-McRae/Arcane/blob/main/docs/BENCHMARKS.md" target="_blank" rel="noopener"><b>Benchmarks</b><span>Method, ceilings, reproducible suite</span></a>
+        <a class="doc-link reveal" href="https://github.com/Sean-McRae/Arcane/blob/main/docs/WHY_ARCANE.md" target="_blank" rel="noopener"><b>Why Arcane</b><span>Five design choices that fit Strix Halo</span></a>
+        <a class="doc-link reveal" href="https://github.com/Sean-McRae/Arcane/blob/main/docs/BRAND.md" target="_blank" rel="noopener"><b>Brand guide</b><span>Palette, logo, voice, visual rules</span></a>
+        <a class="doc-link reveal" href="https://github.com/Sean-McRae/Arcane/blob/main/docs/DOCKER.md" target="_blank" rel="noopener"><b>Docker</b><span>Container image build and run line</span></a>
+        <a class="doc-link reveal" href="https://github.com/Sean-McRae/Arcane/blob/main/docs/README.md" target="_blank" rel="noopener"><b>All documents</b><span>Complete documentation index</span></a>
+      </div>
+    </div>
+  </section>
+
+  <section style="padding-top:24px">
+    <div class="wrap">
+      <div class="cta-band reveal">
+        <p class="eyebrow">Ready the ritual</p>
+        <h2>Run your models on <span class="grad-text">Arcane</span></h2>
+        <p>Open source under Apache-2.0. Built for AMD Strix Halo. Tuned on real hardware.</p>
+        <div class="hero-ctas">
+          <a class="btn btn-primary" href="https://github.com/Sean-McRae/Arcane" target="_blank" rel="noopener">★ Star on GitHub</a>
+          <a class="btn btn-ghost" href="#quickstart">Quick start</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <a class="brand" href="#top"><img src="brand/arcane-logo.svg" alt="">ARCANE</a>
+    <div>Apache-2.0 · Engineered for AMD Strix Halo · Built in the open</div>
+    <div><a href="https://github.com/Sean-McRae/Arcane" target="_blank" rel="noopener">GitHub</a> · <a href="https://github.com/Sean-McRae/Arcane/blob/main/docs/README.md" target="_blank" rel="noopener">Docs</a></div>
+  </div>
+</footer>
+
+<script>
+(function () {
+  const SHOT = new URLSearchParams(location.search).has('shot');
+  // scroll reveal
+  if (SHOT) {
+    document.querySelectorAll('.reveal').forEach((el) => el.classList.add('in'));
+  }
+  const io = new IntersectionObserver((entries) => {
+    for (const e of entries) if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); }
+  }, { threshold: 0.12 });
+  if (!SHOT) document.querySelectorAll('.reveal').forEach((el) => io.observe(el));
+
+  // count up stats
+  const cio = new IntersectionObserver((entries) => {
+    if (SHOT) return;
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      const el = e.target; cio.unobserve(el);
+      const target = parseFloat(el.dataset.count || '0');
+      const suffix = el.dataset.suffix || '';
+      if (!target) continue;
+      const decimals = (el.dataset.count.split('.')[1] || '').length;
+      const t0 = performance.now(), dur = 1400;
+      function tick(now) {
+        const p = Math.min(1, (now - t0) / dur);
+        const v = target * (1 - Math.pow(1 - p, 3));
+        let s;
+        if (decimals) s = v.toFixed(1);
+        else s = Math.round(v).toLocaleString('en-US');
+        el.textContent = s + suffix;
+        if (p < 1) requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    }
+  }, { threshold: 0.5 });
+  if (!SHOT) document.querySelectorAll('[data-count]').forEach((el) => cio.observe(el));
+
+  // copy buttons
+  document.querySelectorAll('.copy-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(btn.dataset.copy); } catch (e) {}
+      const old = btn.textContent; btn.textContent = 'Copied ✓';
+      setTimeout(() => { btn.textContent = old; }, 1400);
+    });
+  });
+
+  // hero starfield + drifting rune motes
+  const canvas = document.getElementById('spark-canvas');
+  if (!canvas) return;
+  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const ctx = canvas.getContext('2d');
+  let w = 0, h = 0, dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let stars = [];
+  const colors = ['95,228,255', '167,139,250', '224,107,255', '214,245,255'];
+  function resize() {
+    const r = canvas.getBoundingClientRect();
+    w = r.width; h = r.height;
+    canvas.width = Math.floor(w * dpr); canvas.height = Math.floor(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const count = Math.min(110, Math.floor(w * h / 14000));
+    stars = Array.from({ length: count }, () => ({
+      x: Math.random() * w, y: Math.random() * h,
+      r: Math.random() * 1.8 + 0.4,
+      vx: (Math.random() - 0.5) * 0.12,
+      vy: -Math.random() * 0.22 - 0.03,
+      ph: Math.random() * Math.PI * 2,
+      tw: Math.random() * 1.6 + 0.5,
+      c: colors[Math.floor(Math.random() * colors.length)]
+    }));
+  }
+  let shotDone = false;
+  function frame(now) {
+    if (SHOT && shotDone) return;
+    shotDone = true;
+    ctx.clearRect(0, 0, w, h);
+    const t = now / 1000;
+    for (const s of stars) {
+      if (!reduce) {
+        s.x += s.vx + Math.sin(t * 0.4 + s.ph) * 0.06;
+        s.y += s.vy;
+        if (s.y < -10) { s.y = h + 10; s.x = Math.random() * w; }
+        if (s.x < -10) s.x = w + 10;
+        if (s.x > w + 10) s.x = -10;
+      }
+      const a = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(t * s.tw + s.ph));
+      ctx.beginPath();
+      ctx.fillStyle = 'rgba(' + s.c + ',' + a.toFixed(3) + ')';
+      ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+      ctx.fill();
+      if (s.r > 1.25) {
+        ctx.beginPath();
+        ctx.fillStyle = 'rgba(' + s.c + ',0.08)';
+        ctx.arc(s.x, s.y, s.r * 5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    if (!reduce) requestAnimationFrame(frame);
+  }
+  resize();
+  window.addEventListener('resize', resize);
+  if (SHOT) { requestAnimationFrame((t) => frame(t)); } else { requestAnimationFrame(frame); }
+})();
+</script>
+</body>
+</html>
